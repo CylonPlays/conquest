@@ -49,20 +49,17 @@
 
 _addon.name     = 'conquest'
 _addon.author   = 'CylonPlays'
-_addon.version  = '3.0.4'
+_addon.version  = '3.0.5'
 _addon.commands = { 'conquest', 'cq' }
 
 require('coroutine')   -- installs coroutine.sleep / coroutine.schedule
-require('logger')
 
--- Windower's libraries RETURN their module; they do not reliably install a
--- global for it. Every addon that works does `config = require('config')`
--- rather than a bare require, so capture the values here.
+-- Windower's libraries RETURN their module; they do not install globals.
+-- Capture every return value explicitly.
 local packets = require('packets')
 local config  = require('config')
 local res     = require('resources')
--- logger is the one library that does install a global; accept either.
-local logger  = require('logger') or _G.logger
+local logger  = require('logger')
 
 -- Fail loudly and specifically if a library is missing, instead of crashing
 -- deeper in with an unhelpful "attempt to index a nil value".
@@ -679,7 +676,9 @@ end)
 windower.register_event('incoming chunk', function(id, data, modified, injected, blocked)
     if id ~= PKT.IN_MENU_1 and id ~= PKT.IN_MENU_2 then return end
 
-    local ok, p = pcall(packets.parse, 'incoming', modified)
+    -- Windower passes the raw packet bytes as `data`; `modified` is a parsed
+    -- table only after the library has processed it. Parse `data` ourselves.
+    local ok, p = pcall(packets.parse, 'incoming', data)
     if not ok or type(p) ~= 'table' then return end
 
     -- Always keep the freshest menu; the driver consumes it when it is ready.

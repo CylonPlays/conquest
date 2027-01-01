@@ -280,7 +280,9 @@ local cmd = function(...) fire('addon command', ...) end
 
 -- Feed a menu packet to the addon.
 local function give_menu(npc_id, npc_index, zone, menu_id)
-    fire('incoming chunk', 0x032, nil, {
+    -- Windower passes raw bytes as `data`; the addon calls packets.parse on it.
+    -- The harness stub returns the table directly, so pass it as the 2nd arg.
+    fire('incoming chunk', 0x032, {
         ['NPC'] = npc_id, ['NPC Index'] = npc_index, ['Zone'] = zone, ['Menu ID'] = menu_id,
     })
 end
