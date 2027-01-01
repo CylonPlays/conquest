@@ -49,7 +49,7 @@
 
 _addon.name     = 'conquest'
 _addon.author   = 'CylonPlays'
-_addon.version  = '3.0.3'
+_addon.version  = '3.0.4'
 _addon.commands = { 'conquest', 'cq' }
 
 require('coroutine')   -- installs coroutine.sleep / coroutine.schedule
@@ -427,12 +427,20 @@ end
 
 local function send_poke(npc)
     dbg(('out 0x01A poke %s (id %s, idx %s)'):format(tostring(npc.name), tostring(npc.id), tostring(npc.index)))
-    packets.inject(packets.new('outgoing', PKT.OUT_POKE, {
-        ['Target']       = npc.id,
-        ['Target Index'] = npc.index,
-        ['Category']     = NPC_INTERACTION_CATEGORY,
-        ['Param']        = 0,
-    }))
+    -- pcalled HERE rather than around the session: this does not yield, so it
+    -- is a legal boundary, and a Windower failure is reported instead of thrown.
+    local ok, err = pcall(function()
+        packets.inject(packets.new('outgoing', PKT.OUT_POKE, {
+            ['Target']       = npc.id,
+            ['Target Index'] = npc.index,
+            ['Category']     = NPC_INTERACTION_CATEGORY,
+            ['Param']        = 0,
+        }))
+    end)
+    if not ok then
+        return false, ('could not poke the NPC: %s'):format(tostring(err))
+    end
+    return true
 end
 
 -- Only the two opaque values come from the recipe. Target, Target Index, Zone
@@ -445,16 +453,21 @@ local function send_choice(step, i, total)
     dbg(('out 0x05B choice %d/%d option=%s unknown1=%s menu_id=%s'):format(
         i, total, tostring(step.option), tostring(step.unknown1), tostring(ctx.menu_id)))
 
-    packets.inject(packets.new('outgoing', PKT.OUT_CHOICE, {
-        ['Target']           = ctx.target,
-        ['Option Index']     = step.option,
-        ['_unknown1']        = step.unknown1,
-        ['Target Index']     = ctx.target_index,
-        ['Automated Message'] = false,
-        ['_unknown2']        = 0,
-        ['Zone']             = ctx.zone,
-        ['Menu ID']          = ctx.menu_id,
-    }))
+    local ok, err = pcall(function()
+        packets.inject(packets.new('outgoing', PKT.OUT_CHOICE, {
+            ['Target']           = ctx.target,
+            ['Option Index']     = step.option,
+            ['_unknown1']        = step.unknown1,
+            ['Target Index']     = ctx.target_index,
+            ['Automated Message'] = false,
+            ['_unknown2']        = 0,
+            ['Zone']             = ctx.zone,
+            ['Menu ID']          = ctx.menu_id,
+        }))
+    end)
+    if not ok then
+        return false, ('could not send the choice: %s'):format(tostring(err))
+    end
     return true
 end
 
@@ -532,7 +545,8 @@ local function run_one(npc, steps, item)
     ctx = { target = nil, target_index = nil, zone = nil, menu_id = nil }
 
     local baseline = count_item(item.id)
-    send_poke(npc)
+    local pok, perr = send_poke(npc)
+    if not pok then return false, perr end
 
     for i, step in ipairs(steps) do
         local menu, err = wait_menu()
@@ -707,25 +721,44 @@ local function split_count(args)
     return raw, 1
 end
 
+-- Release everything a session owns. Kept separate so a wedged session can be
+-- cleared by hand via //cq reset.
+local function finish_session()
+    busy, stopped_flag = false, false
+    pending_menu = nil
+    learn_active = nil
+end
+
+-- A crashed session could leave busy stuck true. If the previous run has gone
+-- quiet for this long, assume it died and let a new one start.
+local STALE_AFTER = 120
+local session_started = 0
+
 local function start(fn, ...)
-    if busy then
+    if busy and (now() - session_started) < STALE_AFTER then
         warn('already running -- //cq stop first')
         return
     end
+    if busy then warn('previous run looks dead; resetting') end
+
     busy = true
     stopped_flag = false
+    session_started = now()
 
     -- Capture the varargs here; the scheduled closure is not itself vararg.
     local args = { ... }
+
+    -- NO pcall around fn. pcall is a C call, and LuaJIT (Lua 5.1, which
+    -- Windower uses) cannot yield across one. fn calls coroutine.sleep to wait
+    -- for menu packets, so wrapping it aborted every wait with
+    -- "attempt to yield across metamethod/C-call boundary".
+    --
+    -- Risky operations that do not yield are pcalled at their own call sites
+    -- instead (packets.inject, windower.ffxi.get_items, packets.parse), so an
+    -- unexpected failure is still reported rather than thrown.
     coroutine.schedule(function()
-        local ok, err = pcall(fn, unpack(args))
-        if not ok then
-            fail('internal error: %s', tostring(err))
-            log_at('log', debug.traceback())
-        end
-        busy, stopped_flag = false, false
-        pending_menu = nil
-        learn_active = nil
+        fn(unpack(args))
+        finish_session()
     end, 0)
 end
 
@@ -738,6 +771,7 @@ local function cmd_help()
     say('  //cq find <text>           look a name up in the item database')
     say('  //cq diag                  dump the item database shape (for bugs)')
     say('  //cq stop                  abort')
+    say('  //cq reset                  clear a wedged session')
     say('  //cq debug on|off          log every packet to conquest.log')
     say('')
     say('No recipe yet? Run //cq learn first -- then //cq buy works forever.')
@@ -753,6 +787,12 @@ windower.register_event('addon command', function(command, ...)
     elseif command == 'stop' then
         stopped_flag = true
         warn('stopping')
+
+    elseif command == 'reset' then
+        -- Force-clear a session that died without cleaning up after itself.
+        stopped_flag, busy = false, false
+        pending_menu, learn_active = nil, nil
+        say('session state cleared')
 
     elseif command == 'debug' then
         local v = (args[1] or ''):lower()

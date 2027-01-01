@@ -612,7 +612,7 @@ check('busy guard rejects a second concurrent run', function()
     return joined:find('already running') ~= nil
 end)
 
-check('internal errors are reported rather than crashing the handler', function()
+check('a failing packet send is reported, not fatal', function()
     reset_world()
     add_npc(5001, 'Rabid Wolf, I.M.')
     config_store.recipes['5001'] = {
@@ -635,7 +635,7 @@ check('internal errors are reported rather than crashing the handler', function(
         return false, 'the error handler itself threw: ' .. tostring(thrown)
     end
     local joined = table.concat(chat_lines, '\n')
-    return joined:find('internal error') ~= nil, joined
+    return joined:find('could not poke the NPC') ~= nil, joined
 end)
 
 section('inventory guards')
