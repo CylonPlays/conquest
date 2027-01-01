@@ -49,7 +49,7 @@
 
 _addon.name     = 'conquest'
 _addon.author   = 'CylonPlays'
-_addon.version  = '3.1.4'
+_addon.version  = '3.1.5'
 _addon.commands = { 'conquest', 'cq' }
 
 require('coroutine')   -- installs coroutine.sleep / coroutine.schedule
@@ -719,6 +719,36 @@ end
 -- server queues them. If a step's Menu ID turns out to be stale the send still
 -- goes out with the context we have, which is what a human clicking quickly
 -- would do anyway.
+-- Close an open dialog. 0x052 ("NPC release") does NOT mean the dialog closed
+-- -- it means the NPC stopped walking toward us. The menu window stays open,
+-- and while it is open the server silently ignores a new poke:
+--
+--   16:16:31  in  0x052 NPC release
+--   16:16:31  out 0x01A poke            <- ignored
+--   16:16:32  out 0x05B option=0 unknown1=16384   <- player pressed Escape
+--   16:16:32  in  0x034 menu            <- now the poke works
+--
+-- option=0 with unknown1=16384 is the dialog's exit choice, captured from the
+-- player's own Escape press. Sending it ourselves is what makes a run of five
+-- unattended instead of requiring a keypress between each purchase.
+local function close_dialog()
+    if not (ctx.target and ctx.target_index and ctx.menu_id) then return false end
+    local ok, err = pcall(function()
+        packets.inject(packets.new('outgoing', PKT.OUT_CHOICE, {
+            ['Target']           = ctx.target,
+            ['Option Index']     = 0,
+            ['_unknown1']        = 16384,
+            ['Target Index']     = ctx.target_index,
+            ['Automated Message'] = false,
+            ['_unknown2']        = 0,
+            ['Zone']             = ctx.zone,
+            ['Menu ID']          = ctx.menu_id,
+        }))
+    end)
+    if ok then dbg('out 0x05B close dialog (option=0 unknown1=16384)') end
+    return ok and true or false, err
+end
+
 -- Poke and wait for the menu, retrying if the poke is ignored.
 --
 -- The log shows a poke issued in the same second as an NPC release gets no
@@ -734,6 +764,12 @@ end
 local function poke_until_menu(npc)
     for attempt = 1, settings.poke_attempts do
         if stopped() then return nil, 'stopped' end
+
+        -- A dialog left open by the previous purchase makes the server ignore
+        -- the poke. Close it first. Sending the exit choice when nothing is
+        -- open is harmless, so do it unconditionally rather than gating on
+        -- whether a release packet happened to arrive.
+        close_dialog()
 
         pending_menu = nil
         local pok, perr = send_poke(npc)
@@ -753,7 +789,10 @@ local function poke_until_menu(npc)
 end
 
 local function run_one(npc, steps, item)
-    ctx = { target = nil, target_index = nil, zone = nil, menu_id = nil }
+    -- Deliberately NOT clearing ctx here. The NPC, zone and menu are the same
+    -- across purchases in one run, and close_dialog needs the previous menu's
+    -- context to send the exit choice. Wiping it meant there was nothing to
+    -- close with on the second purchase.
     local baseline = count_item(item.id)
 
     local menu, err = poke_until_menu(npc)
