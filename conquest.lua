@@ -70,10 +70,35 @@ for _, dep in ipairs({ { 'config', config }, { 'packets', packets }, { 'resource
 end
 
 -- Logging is a convenience, not a requirement. Never let a missing logger
--- take the whole addon down.
+-- take the whole addon down. If Windower's logger is unavailable, fall back to
+-- writing directly to a file so diagnostics still exist.
+local fallback_log_path = nil
+
+local function ensure_fallback_log()
+    if fallback_log_path then return fallback_log_path end
+    local ok, path = pcall(function()
+        return (windower.addon_path or '.') .. '/conquest_fallback.log'
+    end)
+    if ok and path then fallback_log_path = path end
+    return fallback_log_path
+end
+
 local function log_at(level, msg)
     local l = logger
-    if type(l) == 'table' and type(l[level]) == 'function' then l[level](msg) end
+    if type(l) == 'table' and type(l[level]) == 'function' then
+        l[level](msg)
+        return
+    end
+    -- Fallback: append to a file so we have *something* to debug with.
+    local path = ensure_fallback_log()
+    if not path then return end
+    pcall(function()
+        local f = io.open(path, 'a')
+        if f then
+            f:write(('%s [%s] %s\n'):format(os.date('%Y-%m-%d %H:%M:%S'), level, msg))
+            f:close()
+        end
+    end)
 end
 
 -- Windower runs on LuaJIT (5.1), where unpack is a global; newer Lua moved it
@@ -810,6 +835,20 @@ windower.register_event('addon command', function(command, ...)
             end
         end
         if not any then say('no recipes saved yet -- use //cq learn <item>') end
+
+    elseif command == 'where' then
+        -- Show where things actually are, to debug missing logs.
+        say('logger: %s', type(logger))
+        if type(logger) == 'table' then
+            local fields = {}
+            for k in pairs(logger) do fields[#fields+1] = k end
+            table.sort(fields)
+            say('logger fields: %s', table.concat(fields, ', '))
+        end
+        say('config: %s', type(config))
+        say('packets: %s', type(packets))
+        say('busy: %s', tostring(busy))
+        say('debug: %s', tostring(settings.debug))
 
     elseif command == 'diag' then
         -- Dumps the shape of Windower's item database. Run this if name lookup
