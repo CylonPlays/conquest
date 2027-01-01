@@ -137,6 +137,10 @@ local ITEM_ROWS = {
     [1004] = { name = "Mercenary Captain's Gloves" },
     [1005] = { name = 'Combat Caster’s Boomerang' }, -- curly apostrophe
     [1006] = { name = 'Paisley Scarf' },
+    -- Abbreviated the way the client actually stores Conquest rewards.
+    [2001] = { name = 'Tctn.Mcn. Coat' },
+    [2002] = { name = 'Foo.Bar. Rod' },
+    [2003] = { name = 'Baz.Qux. Rod' },
 }
 
 local res = {
@@ -694,6 +698,30 @@ check('diag runs and reports the database shape', function()
     cmd('diag')
     local joined = table.concat(chat_lines, '\n')
     return joined:find('res.items is') ~= nil and joined:find('name index') ~= nil, joined
+end)
+
+check('resolves an abbreviated client name from the full wiki name', function()
+    reset_world()
+    -- The client stores "Tctn.Mcn. Coat"; nobody types that. This is the exact
+    -- failure that broke //cq learn in game.
+    cmd('find', "Tactician Magician's Coat")
+    return (chat_lines[#chat_lines] or ''):find('2001') ~= nil,
+        chat_lines[#chat_lines]
+end)
+
+check('does not guess between equally-scoring abbreviations', function()
+    reset_world()
+    -- "Foo.Bar. Rod" and "Baz.Qux. Rod" score identically against a query that
+    -- matches neither, so the addon must refuse rather than buy the wrong item.
+    cmd('find', 'Quux Corge Rod')
+    local last = chat_lines[#chat_lines] or ''
+    return last:find('could be') ~= nil, last
+end)
+
+check('exact match still takes precedence over fuzzy', function()
+    reset_world()
+    cmd('find', 'paisley scarf')
+    return (chat_lines[#chat_lines] or ''):find('1006') ~= nil
 end)
 
 check('unknown command is handled', function()

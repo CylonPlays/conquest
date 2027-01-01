@@ -49,7 +49,7 @@
 
 _addon.name     = 'conquest'
 _addon.author   = 'CylonPlays'
-_addon.version  = '3.0.2'
+_addon.version  = '3.0.3'
 _addon.commands = { 'conquest', 'cq' }
 
 require('coroutine')   -- installs coroutine.sleep / coroutine.schedule
@@ -182,6 +182,14 @@ local function normalize(s)
     return (s:gsub('^%s*(.-)%s*$', '%1'))
 end
 
+-- Split a normalized name into words. normalize() has already turned periods
+-- into spaces, so "Mrc.Cpt. Scythe" becomes mrc, cpt, scythe.
+local function tokenize(s)
+    local out = {}
+    for w in tostring(s):gmatch("[%w']+") do out[#out + 1] = w end
+    return out
+end
+
 -- =============================================================================
 -- ITEM RESOLUTION
 -- =============================================================================
@@ -190,11 +198,12 @@ end
 
 local item_index, item_index_built, item_index_count = nil, false, 0
 
--- Windower's resource tables are not always plain tables. Some are backed by an
--- __index metamethod that materialises an entry on access, in which case
--- pairs() sees an EMPTY table even though res.items[id] works perfectly. Index
--- with pairs() first and fall back to a numeric scan when that finds nothing,
--- so either shape works.
+-- Secondary index: final word -> candidate list. The last word of a Conquest
+-- item is its type (Scythe, Gun, Halberd) and survives abbreviation intact, so
+-- it is the reliable anchor for bridging "Mercenary Captain's Scythe" to the
+-- client's "Mrc.Cpt. Scythe".
+local by_last = {}
+
 local function index_entry(id, it)
     if type(it) ~= 'table' then return end
     for _, field in ipairs({ 'name', 'en' }) do
@@ -204,6 +213,13 @@ local function index_entry(id, it)
             if not item_index[k] then
                 item_index[k] = id
                 item_index_count = item_index_count + 1
+
+                local toks = tokenize(k)
+                if #toks > 0 then
+                    local last = toks[#toks]
+                    by_last[last] = by_last[last] or {}
+                    by_last[last][#by_last[last] + 1] = { name = k, id = id, toks = toks }
+                end
             end
         end
     end
@@ -234,6 +250,48 @@ local function build_item_index()
     end
 
     dbg(('item index built: %d names'):format(item_index_count))
+end
+
+-- Score how well a candidate matches a query. The final word must match -- that
+-- is the item type, and it is the part FFXI does not abbreviate. From there a
+-- whole-word agreement is worth most and a matching initial worth less, which
+-- is just enough to line "Mercenary Captain's" up with the client's "Mrc.Cpt.".
+local function token_score(qtoks, ctoks)
+    if #qtoks == 0 or #ctoks == 0 then return 0 end
+    if qtoks[#qtoks] ~= ctoks[#ctoks] then return 0 end
+
+    local score, matched = 10, 0
+    for i = 1, math.min(#qtoks, #ctoks) - 1 do
+        if qtoks[i] == ctoks[i] then
+            matched = matched + 2
+        elseif qtoks[i]:sub(1, 1) == ctoks[i]:sub(1, 1) then
+            matched = matched + 1
+        end
+    end
+    return score + matched * 5 - math.abs(#qtoks - #ctoks)
+end
+
+-- Best abbreviation-tolerant match. Returns nil rather than guessing when two
+-- candidates score the same, because buying the wrong item is worse than being
+-- asked to type more.
+local function best_token_match(key)
+    local qtoks = tokenize(key)
+    if #qtoks == 0 then return nil end
+
+    local candidates = by_last[qtoks[#qtoks]]
+    if not candidates then return nil end
+
+    local best, best_score, ties = nil, 0, 0
+    for _, c in ipairs(candidates) do
+        local s = token_score(qtoks, c.toks)
+        if s > best_score then
+            best, best_score, ties = c, s, 1
+        elseif s == best_score and s > 0 then
+            ties = ties + 1
+        end
+    end
+    if best and ties == 1 then return best end
+    return nil, ties, best
 end
 
 -- Returns id, display_name  |  nil, reason
@@ -267,9 +325,20 @@ local function resolve_item(query)
     elseif #hits > 1 then
         table.sort(hits, function(a, b) return a.name < b.name end)
         local shown = {}
-        for i = 1, math.min(6, #hits) do shown[i] = hits[i].name end
+        for i = 1, math.min(15, #hits) do shown[i] = hits[i].name end
         return nil, ('"%s" is ambiguous (%d matches): %s%s')
-            :format(query, #hits, table.concat(shown, ', '), #hits > 6 and ', ...' or '')
+            :format(query, #hits, table.concat(shown, ', '), #hits > 15 and ', ...' or '')
+    end
+
+    -- Abbreviation-tolerant match. The client stores "Mrc.Cpt. Scythe" where the
+    -- wiki and every player say "Mercenary Captain's Scythe", so this is the
+    -- path that actually matters for Conquest rewards.
+    local fuzzy, fuzzy_ties, fuzzy_best = best_token_match(key)
+    if fuzzy then
+        dbg(('fuzzy match: "%s" -> %s'):format(query, fuzzy.name))
+        return fuzzy.id, fuzzy.name
+    elseif fuzzy_ties and fuzzy_ties > 1 then
+        return nil, ('"%s" could be %s -- be more specific'):format(query, fuzzy_best.name)
     end
 
     if item_index_count == 0 then
