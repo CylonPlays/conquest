@@ -49,7 +49,7 @@
 
 _addon.name     = 'conquest'
 _addon.author   = 'CylonPlays'
-_addon.version  = '3.1.2'
+_addon.version  = '3.1.3'
 _addon.commands = { 'conquest', 'cq' }
 
 require('coroutine')   -- installs coroutine.sleep / coroutine.schedule
@@ -286,6 +286,7 @@ recipes = load_recipes()
 
 local stopped_flag = false
 local busy         = false   -- a session coroutine owns the NPC right now
+local released_at  = 0       -- os.clock() of the last 0x052, or 0 if never
 local pending_menu = nil     -- most recent 0x032/0x034, consumed by the driver
 local learn_active = nil     -- { item, baseline, recorded, deadline }
 
@@ -698,6 +699,22 @@ end
 -- SESSIONS
 -- =============================================================================
 
+-- After a purchase the NPC releases us, but the release is not instantaneous
+-- and poking too early gets no menu at all -- the log showed the first poke
+-- answered in 1s and the second timing out after 10s, because the NPC was
+-- still finishing the previous interaction. Give it a moment to settle.
+local function wait_npc_free()
+    if released_at == 0 then return true end
+    local deadline = now() + settings.menu_timeout
+    while not stopped() do
+        -- A fresh release means it is settled; otherwise just give it a beat.
+        if now() - released_at >= 0.5 then return true end
+        if now() > deadline then return false end
+        coroutine.sleep(0.1)
+    end
+    return false
+end
+
 -- One purchase: poke, walk the recipe, confirm the item landed.
 -- Wait for the first menu after a poke, then send every recorded step.
 --
@@ -716,7 +733,10 @@ local function run_one(npc, steps, item)
     pending_menu = nil
     ctx = { target = nil, target_index = nil, zone = nil, menu_id = nil }
 
+    if not wait_npc_free() then return false, 'NPC did not become available' end
+
     local baseline = count_item(item.id)
+    pending_menu = nil
     local pok, perr = send_poke(npc)
     if not pok then return false, perr end
 
@@ -833,9 +853,12 @@ windower.register_event('outgoing chunk', function(id, original, modified, injec
     local ok, p = pcall(packets.parse, 'outgoing', modified)
     if not ok or type(p) ~= 'table' then return end
 
-    dbg(('out 0x05B %s option=%s unknown1=%s menu_id=%s'):format(
-        injected and '(injected)' or '(player)',
-        tostring(p['Option Index']), tostring(p['_unknown1']), tostring(p['Menu ID'])))
+    -- send_choice already logs the choices we send; only log the player's own
+    -- here, otherwise every injected choice appears twice in the log.
+    if not injected then
+        dbg(('out 0x05B (player) option=%s unknown1=%s menu_id=%s'):format(
+            tostring(p['Option Index']), tostring(p['_unknown1']), tostring(p['Menu ID'])))
+    end
 
     -- While learning we only want choices the player made by hand.
     if learn_active and not injected then
@@ -871,7 +894,9 @@ windower.register_event('incoming chunk', function(id, data, modified, injected,
 end)
 
 windower.register_event('incoming chunk', function(id, data, modified, injected, blocked)
-    if id == PKT.IN_RELEASE then dbg('in 0x052 NPC release')
+    if id == PKT.IN_RELEASE then
+        released_at = now()
+        dbg('in 0x052 NPC release')
     elseif id == PKT.IN_DIALOG then dbg('in 0x05C dialog information') end
 end)
 
