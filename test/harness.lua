@@ -760,6 +760,48 @@ check('resolves an abbreviated client name from the full wiki name', function()
         chat_lines[#chat_lines]
 end)
 
+check('sends consecutive choices without waiting for a menu between them', function()
+    reset_world()
+    add_npc(5001, 'Rabid Wolf, I.M.')
+
+    -- Two steps in ONE menu. The server sends a menu packet only when the
+    -- dialog changes level, so no second menu arrives between these choices.
+    -- The old run_one waited for one per step and timed out on step 2.
+    seed_recipe(5001, 'musketeer gun', 1002,
+        { { option = 32800, unknown1 = 0 }, { option = 2, unknown1 = 35 } })
+
+    cmd('buy', 1, 'musketeer gun')
+
+    local menus_fed = 0
+    local delivered = false
+    sleep_hook = function()
+        -- Exactly one menu, as in the real capture.
+        if menus_fed == 0 then
+            give_menu(5001, 142, 245, 32763)
+            menus_fed = 1
+        end
+        if not delivered then
+            give_item(1002, 1)
+            delivered = true
+        end
+    end
+    resume_all()
+
+    local choices = {}
+    for _, pk in ipairs(injected) do
+        if pk._id == 0x05B then
+            choices[#choices + 1] = tostring(pk._fields['Option Index'])
+        end
+    end
+    if #choices ~= 2 then
+        return false, ('sent %d choices, expected 2: %s'):format(#choices, table.concat(choices, ','))
+    end
+    if choices[1] ~= '32800' or choices[2] ~= '2' then
+        return false, 'wrong options: ' .. table.concat(choices, ',')
+    end
+    return true
+end)
+
 check('does not guess between equally-scoring abbreviations', function()
     reset_world()
     -- "Foo.Bar. Rod" and "Baz.Qux. Rod" score identically against a query that

@@ -49,7 +49,7 @@
 
 _addon.name     = 'conquest'
 _addon.author   = 'CylonPlays'
-_addon.version  = '3.1.1'
+_addon.version  = '3.1.2'
 _addon.commands = { 'conquest', 'cq' }
 
 require('coroutine')   -- installs coroutine.sleep / coroutine.schedule
@@ -699,6 +699,19 @@ end
 -- =============================================================================
 
 -- One purchase: poke, walk the recipe, confirm the item landed.
+-- Wait for the first menu after a poke, then send every recorded step.
+--
+-- The old version waited for a menu packet before EACH step, on the assumption
+-- that the server sends one per choice. It does not: a menu packet arrives when
+-- the dialog changes LEVEL, and consecutive choices inside the same menu share
+-- one Menu ID. Conquest purchases click through several options within a single
+-- menu, so waiting per step blocked forever on step 2 -- the log showed the
+-- first choice sent, then a timeout, with no second menu ever arriving.
+--
+-- So: wait once for the dialog to open, then fire the steps in order. The
+-- server queues them. If a step's Menu ID turns out to be stale the send still
+-- goes out with the context we have, which is what a human clicking quickly
+-- would do anyway.
 local function run_one(npc, steps, item)
     pending_menu = nil
     ctx = { target = nil, target_index = nil, zone = nil, menu_id = nil }
@@ -707,15 +720,16 @@ local function run_one(npc, steps, item)
     local pok, perr = send_poke(npc)
     if not pok then return false, perr end
 
+    -- One wait: for the dialog to open at all.
+    local menu, err = wait_menu()
+    if not menu then return false, err end
+
+    ctx.target       = menu.npc       or ctx.target
+    ctx.target_index = menu.npc_index or ctx.target_index
+    ctx.zone         = menu.zone      or ctx.zone
+    ctx.menu_id      = menu.menu_id   or ctx.menu_id
+
     for i, step in ipairs(steps) do
-        local menu, err = wait_menu()
-        if not menu then return false, err end
-
-        ctx.target       = menu.npc       or ctx.target
-        ctx.target_index = menu.npc_index or ctx.target_index
-        ctx.zone         = menu.zone      or ctx.zone
-        ctx.menu_id      = menu.menu_id   or ctx.menu_id
-
         local ok, serr = send_choice(step, i, #steps)
         if not ok then return false, serr end
     end
