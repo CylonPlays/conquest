@@ -200,11 +200,14 @@ local stubs = {
     packets   = packets,
     resources = res,
 }
--- Windower's libraries install themselves as globals when required (that is why
--- the addon calls require('logger') and then uses `logger` bare). Mirror that.
+-- Model Windower faithfully. `logger` installs a global, but config/packets/
+-- resources only RETURN their module -- that is why every working addon writes
+-- `config = require('config')` instead of a bare require. Setting globals for
+-- every library here is exactly what let the original bare-require bug pass.
+local installs_global = { logger = true }
 _G.require = function(name)
     if stubs[name] ~= nil then
-        _G[name] = stubs[name]
+        if installs_global[name] then _G[name] = stubs[name] end
         return stubs[name]
     end
     return real_require(name)

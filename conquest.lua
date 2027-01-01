@@ -49,14 +49,35 @@
 
 _addon.name     = 'conquest'
 _addon.author   = 'CylonPlays'
-_addon.version  = '3.0'
+_addon.version  = '3.0.1'
 _addon.commands = { 'conquest', 'cq' }
 
+require('coroutine')   -- installs coroutine.sleep / coroutine.schedule
 require('logger')
-require('coroutine')
-require('config')
+
+-- Windower's libraries RETURN their module; they do not reliably install a
+-- global for it. Every addon that works does `config = require('config')`
+-- rather than a bare require, so capture the values here.
 local packets = require('packets')
+local config  = require('config')
 local res     = require('resources')
+-- logger is the one library that does install a global; accept either.
+local logger  = require('logger') or _G.logger
+
+-- Fail loudly and specifically if a library is missing, instead of crashing
+-- deeper in with an unhelpful "attempt to index a nil value".
+for _, dep in ipairs({ { 'config', config }, { 'packets', packets }, { 'resources', res } }) do
+    if type(dep[2]) ~= 'table' then
+        error(('%s: the Windower "%s" library did not load'):format(_addon.name, dep[1]), 0)
+    end
+end
+
+-- Logging is a convenience, not a requirement. Never let a missing logger
+-- take the whole addon down.
+local function log_at(level, msg)
+    local l = logger
+    if type(l) == 'table' and type(l[level]) == 'function' then l[level](msg) end
+end
 
 -- Windower runs on LuaJIT (5.1), where unpack is a global; newer Lua moved it
 -- into the table. Support both so the offline test suite can use the same code.
@@ -122,19 +143,19 @@ local function stopped() return stopped_flag end
 local function say(fmt, ...)
     local msg = select('#', ...) > 0 and string.format(fmt, ...) or fmt
     windower.add_to_chat(207, 'cq: ' .. msg)
-    logger.log(msg)
+    log_at('log', msg)
 end
 
 local function warn(fmt, ...)
     local msg = select('#', ...) > 0 and string.format(fmt, ...) or fmt
     windower.add_to_chat(167, 'cq: ' .. msg)
-    logger.log('WARN ' .. msg)
+    log_at('log', 'WARN ' .. msg)
 end
 
 local function fail(fmt, ...)
     local msg = select('#', ...) > 0 and string.format(fmt, ...) or fmt
     windower.add_to_chat(167, 'cq: ' .. msg)
-    logger.error(msg)
+    log_at('error', msg)
 end
 
 local function dbg(...)
@@ -144,7 +165,7 @@ local function dbg(...)
         local v = select(i, ...)
         parts[i] = (type(v) == 'table') and table.concat(v, ' ') or tostring(v)
     end
-    logger.log(table.concat(parts, ' '))
+    log_at('log', table.concat(parts, ' '))
 end
 
 -- Collapse whitespace, lowercase, unify curly quotes. Conquest item names are
@@ -602,7 +623,7 @@ local function start(fn, ...)
         local ok, err = pcall(fn, unpack(args))
         if not ok then
             fail('internal error: %s', tostring(err))
-            logger.log(debug.traceback())
+            log_at('log', debug.traceback())
         end
         busy, stopped_flag = false, false
         pending_menu = nil
