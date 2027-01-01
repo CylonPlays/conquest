@@ -90,7 +90,44 @@ local handlers    = {}
 local injected    = {}
 local saved_confs = 0
 
+-- Keep the addon's log and recipe files out of the repo.
+local SANDBOX = '/workspace/.opencode/tmp/cq-harness'
+local RECIPE_FILE = SANDBOX .. '/conquest_recipes.txt'
+
+-- fengari's io is incomplete (io.open is nil), so back it with a tiny
+-- in-memory filesystem. The addon only needs open/read/lines/write/close.
+local FS = {}
+io = io or {}
+io.open = function(path, mode)
+    if mode == 'r' then
+        local data = FS[path]
+        if not data then return nil end
+        return {
+            close = function() end,
+            read  = function() return data end,
+            lines = function()
+                local i = 0
+                return function()
+                    i = i + 1
+                    local line = data:match('^(.-)\n')
+                    if line then data = data:sub(#line + 2) return line end
+                    if data ~= '' then local rest = data; data = ''; return rest end
+                    return nil
+                end
+            end,
+        }
+    end
+    -- 'w' and 'a'
+    local buf = (mode == 'a' and FS[path]) or ''
+    return {
+        write = function(self, str) buf = buf .. str end,
+        close = function() FS[path] = buf end,
+    }
+end
+io._fs = FS
+
 local windower = {
+    addon_path = SANDBOX .. '/',
     add_to_chat = function(color, msg) chat_lines[#chat_lines + 1] = msg end,
     register_event = function(name, fn)
         handlers[name] = handlers[name] or {}
@@ -179,7 +216,6 @@ local config = {
 local function reset_config()
     config_store = config_store or {}
     for k in pairs(config_store) do config_store[k] = nil end
-    config_store.recipes      = {}
     config_store.menu_timeout = 10
     config_store.item_timeout = 20
     config_store.learn_timeout = 180
@@ -236,16 +272,15 @@ coroutine.schedule = function(fn, delay)
     return co
 end
 
-local chunk, err = loadfile(ADDON)
-if not chunk then
-    print(('FATAL: %s does not parse:\n  %s'):format(ADDON, tostring(err)))
-    os.exit(1)
-end
-
-local ok, load_err = pcall(chunk)
-if not ok then
-    print(('FATAL: addon errored while loading:\n  %s'):format(tostring(load_err)))
-    os.exit(1)
+-- Load the addon fresh. Reloading per test (rather than once) exercises the
+-- real //lua load path, including config/recipe initialisation -- which is
+-- exactly where the XML and bare-require bugs were hiding.
+local function load_addon()
+    handlers = {}
+    local chunk, err = loadfile(ADDON)
+    if not chunk then error(('addon does not parse: %s'):format(tostring(err)), 0) end
+    local ok, lerr = pcall(chunk)
+    if not ok then error(('addon errored while loading: %s'):format(tostring(lerr)), 0) end
 end
 
 -- -----------------------------------------------------------------------------
@@ -263,10 +298,54 @@ local function reset_world()
     for i = 1, 30 do world.inv[0][i] = { id = 0, count = 0 } end
     world.target.me = { id = 99, index = 0, name = 'Tester', x = 0, y = 0, is_npc = false }
     reset_config()
-    -- Clear the addon's own busy/stopped flags. Zone change is the supported
-    -- way to do that from outside, so reuse it rather than reaching into locals.
-    fire('zone change')
-    fire('logout')
+    io._fs[RECIPE_FILE] = nil
+    handlers = {}
+    load_addon()
+end
+
+-- Write a recipe file and reload, so the addon picks it up the way a real
+-- //lua load would.
+local function seed_recipe(npc_id, item_key, item_id, steps)
+    local parts = {}
+    for _, st in ipairs(steps) do
+        parts[#parts + 1] = tostring(st.option) .. ':' .. tostring(st.unknown1)
+    end
+    local line = table.concat({
+        tostring(npc_id), item_key, tostring(item_id), item_key, 'Test NPC',
+        table.concat(parts, ','),
+    }, '|')
+    local f = assert(io.open(RECIPE_FILE, 'w'))
+    f:write('# test recipe\n' .. line .. '\n')
+    f:close()
+    load_addon()
+end
+
+-- Read back the recipe file the addon wrote, to assert on learned recipes.
+local function saved_recipes()
+    local out = {}
+    local f = io.open(RECIPE_FILE, 'r')
+    if not f then return out end
+    for line in f:lines() do
+        if line:sub(1, 1) ~= '#' and line:find('|') then
+            local npc_id, item_key, item_id =
+                line:match('^([^|]*)|([^|]*)|([^|]*)|')
+            if npc_id and item_key then
+                -- Steps is the FINAL field, so a comma inside an earlier field
+                -- (the test NPC is "Rabid Wolf, I.M.") cannot be mistaken for a
+                -- step separator.
+                local npc_id2, item_key2, item_id, item_name, npc_name, steps =
+                    line:match('^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|(.*)$')
+                out[npc_id] = out[npc_id] or {}
+                out[npc_id][item_key] = {
+                    item_id = tonumber(item_id),
+                    steps   = steps,
+                    line    = line,
+                }
+            end
+        end
+    end
+    f:close()
+    return out
 end
 
 local function add_npc(id, name, index, x)
@@ -397,16 +476,12 @@ check('records manual choices and saves a recipe', function()
 
     resume_all()
 
-    local r = config_store.recipes['5001']
-    if not r then return false, 'no recipe stored' end
-    local rec = r["mercenary captain's scythe"]
+    local saved = saved_recipes()['5001']
+    if not saved then return false, 'no recipe file written' end
+    local rec = saved["mercenary captain's scythe"]
     if not rec then return false, 'recipe keyed incorrectly' end
-    if #rec.steps ~= 2 then return false, ('expected 2 steps, got %d'):format(#rec.steps) end
-    if rec.steps[1].option ~= 3 or rec.steps[1].unknown1 ~= 16384 then
-        return false, 'step 1 mismatch'
-    end
-    if rec.steps[2].option ~= 12 or rec.steps[2].unknown1 ~= 0 then
-        return false, 'step 2 mismatch'
+    if rec.steps ~= '3:16384,12:0' then
+        return false, ('steps were %q, expected "3:16384,12:0"'):format(tostring(rec.steps))
     end
     return true
 end)
@@ -426,10 +501,9 @@ check('learn ignores choices the addon itself injected', function()
     end
     resume_all()
 
-    local rec = config_store.recipes['5001'] and config_store.recipes['5001']['musketeer gun']
+    local rec = saved_recipes()['5001'] and saved_recipes()['5001']['musketeer gun']
     if not rec then return false, 'nothing saved' end
-    if #rec.steps ~= 1 then return false, ('expected 1 step, got %d'):format(#rec.steps) end
-    return rec.steps[1].option == 7
+    return rec.steps == '7:1', ('steps were %q'):format(tostring(rec.steps))
 end)
 
 check('keys the recipe to the NPC the player actually talked to', function()
@@ -448,7 +522,7 @@ check('keys the recipe to the NPC the player actually talked to', function()
     end
     resume_all()
 
-    if config_store.recipes['7777'] then return true end
+    if saved_recipes()['7777'] then return true end
     return false, 'recipe was not keyed to the NPC from the choice packets'
 end)
 
@@ -458,12 +532,8 @@ check('replays the recipe and buys the right count', function()
     local npc = add_npc(5001, 'Rabid Wolf, I.M.')
 
     -- Seed a recipe directly.
-    config_store.recipes['5001'] = {
-        ["mercenary captain's scythe"] = {
-            item_id = 1001, item_name = "Mercenary Captain's Scythe",
-            steps = { { option = 3, unknown1 = 16384 }, { option = 12, unknown1 = 0 } },
-        },
-    }
+    seed_recipe(5001, "mercenary captain's scythe", 1001,
+        { { option = 3, unknown1 = 16384 }, { option = 12, unknown1 = 0 } })
 
     cmd('buy', 3, "mercenary captain's scythe")
 
@@ -500,12 +570,7 @@ end)
 check('uses live Menu ID from the incoming packet, not a stored one', function()
     reset_world()
     add_npc(5001, 'Rabid Wolf, I.M.')
-    config_store.recipes['5001'] = {
-        ['musketeer gun'] = {
-            item_id = 1002, item_name = 'Musketeer Gun',
-            steps = { { option = 4, unknown1 = 0 } },
-        },
-    }
+    seed_recipe(5001, 'musketeer gun', 1002, { { option = 4, unknown1 = 0 } })
     cmd('buy', 1, 'musketeer gun')
 
     local fed = false
@@ -543,9 +608,7 @@ section('failure handling')
 check('times out gracefully when the NPC never responds', function()
     reset_world()
     add_npc(5001, 'Rabid Wolf, I.M.')
-    config_store.recipes['5001'] = {
-        ['musketeer gun'] = { item_id = 1002, steps = { { option = 1, unknown1 = 0 } } },
-    }
+    seed_recipe(5001, 'musketeer gun', 1002, { { option = 1, unknown1 = 0 } })
     cmd('buy', 1, 'musketeer gun')
     resume_all()   -- no menu packets ever arrive
 
@@ -556,9 +619,7 @@ end)
 check('reports failure when the choice is made but no item arrives', function()
     reset_world()
     add_npc(5001, 'Rabid Wolf, I.M.')
-    config_store.recipes['5001'] = {
-        ['musketeer gun'] = { item_id = 1002, steps = { { option = 1, unknown1 = 0 } } },
-    }
+    seed_recipe(5001, 'musketeer gun', 1002, { { option = 1, unknown1 = 0 } })
     cmd('buy', 1, 'musketeer gun')
 
     local fed = false
@@ -576,9 +637,7 @@ end)
 check('//cq stop aborts a running session', function()
     reset_world()
     add_npc(5001, 'Rabid Wolf, I.M.')
-    config_store.recipes['5001'] = {
-        ['musketeer gun'] = { item_id = 1002, steps = { { option = 1, unknown1 = 0 } } },
-    }
+    seed_recipe(5001, 'musketeer gun', 1002, { { option = 1, unknown1 = 0 } })
     cmd('buy', 50, 'musketeer gun')
 
     local stopped = false
@@ -599,9 +658,7 @@ end)
 check('busy guard rejects a second concurrent run', function()
     reset_world()
     add_npc(5001, 'Rabid Wolf, I.M.')
-    config_store.recipes['5001'] = {
-        ['musketeer gun'] = { item_id = 1002, steps = { { option = 1, unknown1 = 0 } } },
-    }
+    seed_recipe(5001, 'musketeer gun', 1002, { { option = 1, unknown1 = 0 } })
     cmd('buy', 5, 'musketeer gun')
     sleep_hook = function() end
     -- Run only one round so the session is still mid-flight.
@@ -617,9 +674,7 @@ end)
 check('a failing packet send is reported, not fatal', function()
     reset_world()
     add_npc(5001, 'Rabid Wolf, I.M.')
-    config_store.recipes['5001'] = {
-        ['musketeer gun'] = { item_id = 1002, steps = { { option = 1, unknown1 = 0 } } },
-    }
+    seed_recipe(5001, 'musketeer gun', 1002, { { option = 1, unknown1 = 0 } })
 
     -- Make packet injection blow up the way an unexpected Windower failure would.
     -- The addon's own error handler must survive this.
@@ -645,9 +700,7 @@ check('refuses when inventory is full', function()
     reset_world()
     add_npc(5001, 'Rabid Wolf, I.M.')
     for i = 1, 30 do world.inv[0][i] = { id = 2000 + i, count = 1 } end  -- all full
-    config_store.recipes['5001'] = {
-        ['musketeer gun'] = { item_id = 1002, steps = { { option = 1, unknown1 = 0 } } },
-    }
+    seed_recipe(5001, 'musketeer gun', 1002, { { option = 1, unknown1 = 0 } })
     cmd('buy', 1, 'musketeer gun')
     resume_all()
     local joined = table.concat(chat_lines, '\n')
@@ -658,9 +711,7 @@ check('buys the full requested count even if some are already held', function()
     reset_world()
     add_npc(5001, 'Rabid Wolf, I.M.')
     give_item(1002, 4)   -- already holding 4
-    config_store.recipes['5001'] = {
-        ['musketeer gun'] = { item_id = 1002, steps = { { option = 1, unknown1 = 0 } } },
-    }
+    seed_recipe(5001, 'musketeer gun', 1002, { { option = 1, unknown1 = 0 } })
     cmd('buy', 2, 'musketeer gun')
 
     local fed = false
@@ -687,12 +738,10 @@ end)
 
 check('forget removes a recipe', function()
     reset_world()
-    config_store.recipes['5001'] = {
-        ['musketeer gun'] = { item_id = 1002, steps = { { option = 1, unknown1 = 0 } } },
-    }
+    seed_recipe(5001, 'musketeer gun', 1002, { { option = 1, unknown1 = 0 } })
     cmd('forget', 'musketeer gun')
     local joined = table.concat(chat_lines, '\n')
-    return joined:find('forgot 1') ~= nil and config_store.recipes['5001'] == nil
+    return joined:find('forgot 1') ~= nil and next(saved_recipes()) == nil
 end)
 
 check('diag runs and reports the database shape', function()

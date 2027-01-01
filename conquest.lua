@@ -49,7 +49,7 @@
 
 _addon.name     = 'conquest'
 _addon.author   = 'CylonPlays'
-_addon.version  = '3.0.5'
+_addon.version  = '3.1.1'
 _addon.commands = { 'conquest', 'cq' }
 
 require('coroutine')   -- installs coroutine.sleep / coroutine.schedule
@@ -69,35 +69,61 @@ for _, dep in ipairs({ { 'config', config }, { 'packets', packets }, { 'resource
     end
 end
 
--- Logging is a convenience, not a requirement. Never let a missing logger
--- take the whole addon down. If Windower's logger is unavailable, fall back to
--- writing directly to a file so diagnostics still exist.
-local fallback_log_path = nil
+-- Logging must never fail silently. A diagnostic that quietly does nothing is
+-- worse than no diagnostic: several rounds of blind debugging came from exactly
+-- that. So resolve ONE writable path at load, prove it by writing to it, and
+-- report the outcome in chat at startup. There is no silent-failure branch.
+local log_path, log_note
 
-local function ensure_fallback_log()
-    if fallback_log_path then return fallback_log_path end
-    local ok, path = pcall(function()
-        return (windower.addon_path or '.') .. '/conquest_fallback.log'
+do
+    local candidates = {}
+    local ok_ap, ap = pcall(function() return windower.addon_path end)
+    if ok_ap and type(ap) == 'string' and ap ~= '' then
+        candidates[#candidates + 1] = ap .. 'conquest.log'
+    end
+    local ok_wp, wp = pcall(function()
+        if windower.get_windower_path then return windower.get_windower_path() end
     end)
-    if ok and path then fallback_log_path = path end
-    return fallback_log_path
+    if ok_wp and type(wp) == 'string' and wp ~= '' then
+        candidates[#candidates + 1] = wp .. 'conquest.log'
+    end
+    candidates[#candidates + 1] = 'conquest.log'
+
+    -- io is not guaranteed to exist in every Lua runtime, so check before use
+    -- rather than assuming it. Without it we degrade to chat-only logging and
+    -- say so, instead of dying at load.
+    local have_io = (type(io) == 'table' and type(io.open) == 'function')
+    if have_io then
+        for _, cand in ipairs(candidates) do
+            local h = io.open(cand, 'a')
+            if h then
+                h:close()
+                log_path = cand
+                break
+            end
+        end
+    end
+    if not log_path then
+        log_note = have_io
+            and 'no writable directory found for conquest.log'
+            or 'this Lua runtime has no io library; logging to file is unavailable'
+    end
 end
 
+-- Windower's logger is a convenience; the verified file above is the reliable
+-- path. Try the library, then the file, and never let either break the addon.
 local function log_at(level, msg)
     local l = logger
     if type(l) == 'table' and type(l[level]) == 'function' then
-        l[level](msg)
-        return
+        if pcall(l[level], msg) then return end
     end
-    -- Fallback: append to a file so we have *something* to debug with.
-    local path = ensure_fallback_log()
-    if not path then return end
+    if not log_path then return end
+    if type(io) ~= 'table' or type(io.open) ~= 'function' then return end
     pcall(function()
-        local f = io.open(path, 'a')
-        if f then
-            f:write(('%s [%s] %s\n'):format(os.date('%Y-%m-%d %H:%M:%S'), level, msg))
-            f:close()
-        end
+        local f = io.open(log_path, 'a')
+        if not f then return end
+        f:write(('%s [%s] %s\n'):format(os.date('%Y-%m-%d %H:%M:%S'), level, msg))
+        f:close()
     end)
 end
 
@@ -124,11 +150,13 @@ local NPC_INTERACTION_CATEGORY = 0
 -- SETTINGS
 -- =============================================================================
 
-local defaults = {
-    -- Recipes captured by `//cq learn`, rewritten at runtime:
-    --   recipes[npc_id][item_key] = { item_id, item_name, npc_name, steps }
-    recipes = {},
+-- Only SCALAR settings go through Windower's config library. Recipes live in
+-- their own file below: the config library serialises to XML and an empty table
+-- does not survive that round trip, which is what produced
+--   libs/xml.lua:387: "type" is not defined for numbers
+-- at load time. Owning the recipe format removes that whole class of failure.
 
+local defaults = {
     -- Seconds to wait for the next menu packet before giving up on a step.
     menu_timeout = 10,
     -- Seconds to wait for the item to appear after the final choice.
@@ -137,11 +165,120 @@ local defaults = {
     learn_timeout = 180,
     -- Courtesy pause between two items. The state machine does not need it.
     gap = 1.0,
-    -- Echo every packet to conquest.log. Leave on until things work.
+    -- Echo every packet to the log. Leave on until things work.
     debug = true,
 }
 
-local settings = config.load(defaults)
+local settings
+do
+    local ok, loaded = pcall(config.load, defaults)
+    -- A corrupt or unreadable saved config must not stop the addon loading.
+    settings = (ok and type(loaded) == 'table') and loaded or {}
+end
+
+-- Normalise anything the config library may have mangled on the round trip.
+for key, want in pairs(defaults) do
+    local got = settings[key]
+    if type(want) == 'number' then
+        if type(got) ~= 'number' then settings[key] = want end
+    elseif type(want) == 'boolean' then
+        if got ~= nil and type(got) ~= 'boolean' then settings[key] = want end
+    end
+end
+
+-- =============================================================================
+-- RECIPE STORE
+-- =============================================================================
+-- A flat, pipe-delimited file the addon writes and reads itself. No XML, no
+-- eval of file contents, no serializer edge cases.
+--
+--   npc_id|item_key|item_id|item_name|npc_name|option:unknown1,option:unknown1
+
+local recipes = {}
+local recipes_path = nil
+
+local function recipe_file_path()
+    if recipes_path then return recipes_path end
+    local ok, ap = pcall(function() return windower.addon_path end)
+    if ok and type(ap) == 'string' and ap ~= '' then
+        recipes_path = ap .. 'conquest_recipes.txt'
+    else
+        recipes_path = 'conquest_recipes.txt'
+    end
+    return recipes_path
+end
+
+-- Pipes and newlines would corrupt the format. Item names should not contain
+-- them, but strip rather than trust.
+local function sanitize(value)
+    return tostring(value or ''):gsub('[|\r\n]', ' ')
+end
+
+local function load_recipes()
+    local out = {}
+    if type(io) ~= 'table' or type(io.open) ~= 'function' then return out end
+    local f = io.open(recipe_file_path(), 'r')
+    if not f then return out end
+
+    for line in f:lines() do
+        if line:sub(1, 1) ~= '#' and line:find('|') then
+            local npc_id, item_key, item_id, item_name, npc_name, steps =
+                line:match('^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|(.*)$')
+            if npc_id and item_key and item_key ~= '' then
+                local list = {}
+                for pair in (steps or ''):gmatch('[^,]+') do
+                    local opt, unk = pair:match('^([^:]*):(.*)$')
+                    if opt and opt ~= '' then
+                        list[#list + 1] = {
+                            option   = tonumber(opt) or opt,
+                            unknown1 = tonumber(unk) or unk,
+                        }
+                    end
+                end
+                out[npc_id] = out[npc_id] or {}
+                out[npc_id][item_key] = {
+                    item_id   = tonumber(item_id),
+                    item_name = item_name,
+                    npc_name  = (npc_name ~= '' and npc_name) or nil,
+                    steps     = list,
+                }
+            end
+        end
+    end
+    f:close()
+    return out
+end
+
+local function save_recipes()
+    if type(io) ~= 'table' or type(io.open) ~= 'function' then
+        log_at('error', 'no io library; recipes cannot be persisted')
+        return
+    end
+    local ok, err = pcall(function()
+        local lines = { '# conquest recipes -- written by the addon, safe to edit' }
+        for npc_id, by_item in pairs(recipes) do
+            for item_key, r in pairs(by_item) do
+                local steps = {}
+                for _, st in ipairs(r.steps or {}) do
+                    steps[#steps + 1] = ('%s:%s'):format(tostring(st.option), tostring(st.unknown1))
+                end
+                lines[#lines + 1] = table.concat({
+                    sanitize(npc_id), sanitize(item_key), sanitize(r.item_id),
+                    sanitize(r.item_name), sanitize(r.npc_name),
+                    table.concat(steps, ','),
+                }, '|')
+            end
+        end
+        local f = assert(io.open(recipe_file_path(), 'w'))
+        f:write(table.concat(lines, '\n') .. '\n')
+        f:close()
+    end)
+    if not ok then
+        log_at('error', 'could not save recipes: ' .. tostring(err))
+    end
+end
+
+recipes = load_recipes()
 
 -- =============================================================================
 -- RUNTIME STATE
@@ -532,28 +669,28 @@ local function recipe_key(npc_id, item_name)
 end
 
 local function get_recipe(npc_id, item_name)
-    local by_npc = settings.recipes[recipe_key(npc_id)]
+    local by_npc = recipes[recipe_key(npc_id)]
     if not by_npc then return nil end
     return by_npc[recipe_key(npc_id, item_name)] or by_npc[normalize(item_name)]
 end
 
 local function save_recipe(npc_id, npc_name, item, recorded)
     local nk, ik = recipe_key(npc_id, item.name)
-    settings.recipes[nk] = settings.recipes[nk] or {}
+    recipes[nk] = recipes[nk] or {}
 
     local steps = {}
     for i, s in ipairs(recorded) do
         steps[i] = { option = s.option, unknown1 = s.unknown1 }
     end
 
-    settings.recipes[nk][ik] = {
+    recipes[nk][ik] = {
         item_id   = item.id,
         item_name = item.name,
         npc_name  = npc_name,
         steps     = steps,
         captured  = os.time(),
     }
-    config.save(settings)
+    save_recipes()
     return #steps
 end
 
@@ -826,7 +963,7 @@ windower.register_event('addon command', function(command, ...)
 
     elseif command == 'list' then
         local any = false
-        for npc_id, by_item in pairs(settings.recipes or {}) do
+        for npc_id, by_item in pairs(recipes or {}) do
             for key, r in pairs(by_item) do
                 any = true
                 say('%s  [%s]  %d step(s)%s',
@@ -895,7 +1032,7 @@ windower.register_event('addon command', function(command, ...)
         local q = join_args(args)
         local id = resolve_item(q)
         local removed = 0
-        for npc_id, by_item in pairs(settings.recipes or {}) do
+        for npc_id, by_item in pairs(recipes or {}) do
             for key, r in pairs(by_item) do
                 if (id and r.item_id == id) or key == normalize(q) then
                     by_item[key] = nil
@@ -903,9 +1040,9 @@ windower.register_event('addon command', function(command, ...)
                 end
             end
             -- Drop the NPC entry once it is empty so the config does not rot.
-            if next(by_item) == nil then settings.recipes[npc_id] = nil end
+            if next(by_item) == nil then recipes[npc_id] = nil end
         end
-        config.save(settings)
+        save_recipes()
         if removed > 0 then say('forgot %d recipe(s)', removed)
         else warn('no recipe for "%s"', q) end
 
@@ -957,3 +1094,8 @@ windower.register_event('logout', function()
 end)
 
 say('loaded -- //cq help. Run //cq learn <item> before your first //cq buy.')
+if log_path then
+    say('logging to %s', log_path)
+else
+    warn('%s -- debugging will be blind', log_note or 'log file unavailable')
+end
