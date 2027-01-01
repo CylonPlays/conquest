@@ -760,18 +760,19 @@ end
 -- option=0 with unknown1=16384 is the dialog's exit choice, captured from the
 -- player's own Escape press. Sending it ourselves is what makes a run of five
 -- unattended instead of requiring a keypress between each purchase.
-local function close_dialog()
-    if not (ctx.target and ctx.target_index and ctx.menu_id) then return false end
+local function close_dialog(override)
+    local c = override or ctx
+    if not (c and c.target and c.target_index and c.menu_id) then return false end
 
     local fields = {
-        ['Target']           = ctx.target,
+        ['Target']           = c.target,
         ['Option Index']     = 0,
         ['_unknown1']        = 16384,
-        ['Target Index']     = ctx.target_index,
+        ['Target Index']     = c.target_index,
         ['Automated Message'] = false,
         ['_unknown2']        = 0,
-        ['Zone']             = ctx.zone,
-        ['Menu ID']          = ctx.menu_id,
+        ['Zone']             = c.zone,
+        ['Menu ID']          = c.menu_id,
     }
 
     -- Dump every field we are about to inject, so it can be diffed field-by-field
@@ -1104,13 +1105,23 @@ windower.register_event('addon command', function(command, ...)
 
     elseif command == 'close' then
         -- Diagnostic: fire the addon's close packet on demand so it can be
-        -- diffed field-by-field against a real Escape press. Talk to the NPC
-        -- first so a menu has arrived and ctx is populated.
-        if not (ctx.target and ctx.target_index and ctx.menu_id) then
+        -- diffed field-by-field against a real Escape press. Prefer an active
+        -- purchase's ctx; otherwise fall back to the freshest passive menu,
+        -- which is what you get just by talking to the NPC.
+        local c = ctx
+        if not (c and c.target and c.target_index and c.menu_id) and pending_menu then
+            c = {
+                target       = pending_menu.npc,
+                target_index = pending_menu.npc_index,
+                zone         = pending_menu.zone,
+                menu_id      = pending_menu.menu_id,
+            }
+        end
+        if not (c and c.target and c.target_index and c.menu_id) then
             warn('no dialog context -- talk to the NPC first, then retry')
             return
         end
-        close_dialog()
+        close_dialog(c)
         flush_queue()
         say('addon close packet sent -- see the ALL FIELDS line in the log.')
         say('now press Escape yourself and compare it to the addon line.')
