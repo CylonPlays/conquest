@@ -714,19 +714,50 @@ check('buys the full requested count even if some are already held', function()
     seed_recipe(5001, 'musketeer gun', 1002, { { option = 1, unknown1 = 0 } })
     cmd('buy', 2, 'musketeer gun')
 
-    local fed = false
+    -- The NPC answers every poke, and each purchase yields one item.
     sleep_hook = function()
-        if fed then return end
         give_menu(5001, 3, 231, 850)
-        give_item(1002, 6)
-        fed = true
+        local n = 0
+        for _, pk in ipairs(injected) do
+            if pk._id == 0x05B then n = n + 1 end
+        end
+        if n > 0 then give_item(1002, 4 + n) end
     end
     resume_all()
 
     local pokes = 0
-    for _, p in ipairs(injected) do if p._id == 0x1A then pokes = pokes + 1 end end
+    for _, pk in ipairs(injected) do if pk._id == 0x1A then pokes = pokes + 1 end end
     -- "buy 2" must mean two purchases, not "top up to two".
     return pokes == 2, ('made %d pokes, expected 2'):format(pokes)
+end)
+
+check('re-pokes when the NPC ignores a poke', function()
+    reset_world()
+    add_npc(5001, 'Rabid Wolf, I.M.')
+    seed_recipe(5001, 'musketeer gun', 1002, { { option = 1, unknown1 = 0 } })
+    cmd('buy', 1, 'musketeer gun')
+
+    -- First pokes are ignored (no menu); once three have gone out the NPC
+    -- answers. This is the real failure: a poke issued in the same second as
+    -- an NPC release is silently dropped.
+    local answered = false
+    sleep_hook = function()
+        if answered then return end
+        local n = 0
+        for _, pk in ipairs(injected) do if pk._id == 0x1A then n = n + 1 end end
+        if n >= 3 then
+            give_menu(5001, 3, 231, 850)
+            give_item(1002, 1)
+            answered = true
+        end
+    end
+    resume_all()
+
+    local n = 0
+    for _, pk in ipairs(injected) do if pk._id == 0x1A then n = n + 1 end end
+    if n < 3 then return false, ('only %d pokes; expected a retry'):format(n) end
+    local joined = table.concat(chat_lines, '\n')
+    return joined:find('bought 1/1') ~= nil, joined
 end)
 
 section('misc commands')

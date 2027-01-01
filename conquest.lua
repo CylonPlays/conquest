@@ -49,7 +49,7 @@
 
 _addon.name     = 'conquest'
 _addon.author   = 'CylonPlays'
-_addon.version  = '3.1.3'
+_addon.version  = '3.1.4'
 _addon.commands = { 'conquest', 'cq' }
 
 require('coroutine')   -- installs coroutine.sleep / coroutine.schedule
@@ -165,6 +165,12 @@ local defaults = {
     learn_timeout = 180,
     -- Courtesy pause between two items. The state machine does not need it.
     gap = 1.0,
+    -- How many times to re-poke if the NPC ignores us. A poke issued in the
+    -- same second as an NPC release is silently dropped, so retrying is more
+    -- reliable than waiting for an arbitrary settle period.
+    poke_attempts = 4,
+    -- Pause between poke attempts.
+    poke_retry_delay = 1.5,
     -- Echo every packet to the log. Leave on until things work.
     debug = true,
 }
@@ -699,22 +705,6 @@ end
 -- SESSIONS
 -- =============================================================================
 
--- After a purchase the NPC releases us, but the release is not instantaneous
--- and poking too early gets no menu at all -- the log showed the first poke
--- answered in 1s and the second timing out after 10s, because the NPC was
--- still finishing the previous interaction. Give it a moment to settle.
-local function wait_npc_free()
-    if released_at == 0 then return true end
-    local deadline = now() + settings.menu_timeout
-    while not stopped() do
-        -- A fresh release means it is settled; otherwise just give it a beat.
-        if now() - released_at >= 0.5 then return true end
-        if now() > deadline then return false end
-        coroutine.sleep(0.1)
-    end
-    return false
-end
-
 -- One purchase: poke, walk the recipe, confirm the item landed.
 -- Wait for the first menu after a poke, then send every recorded step.
 --
@@ -729,19 +719,44 @@ end
 -- server queues them. If a step's Menu ID turns out to be stale the send still
 -- goes out with the context we have, which is what a human clicking quickly
 -- would do anyway.
+-- Poke and wait for the menu, retrying if the poke is ignored.
+--
+-- The log shows a poke issued in the same second as an NPC release gets no
+-- response at all, while a poke seconds later is answered normally:
+--
+--   16:13:12  poke -> menu in 1s     (fresh session)
+--   16:13:14  release, then poke -> no menu, 10s timeout
+--
+-- Rather than guess a delay -- an earlier attempt waited a flat 0.5s and the
+-- release and the poke landed in the same second, so it gated nothing -- this
+-- simply re-pokes when no menu turns up. That handles a ignored poke, a slow
+-- NPC, and a genuinely unreachable one without encoding a magic number.
+local function poke_until_menu(npc)
+    for attempt = 1, settings.poke_attempts do
+        if stopped() then return nil, 'stopped' end
+
+        pending_menu = nil
+        local pok, perr = send_poke(npc)
+        if not pok then return nil, perr end
+
+        local menu, err = wait_menu()
+        if menu then return menu end
+
+        if attempt < settings.poke_attempts then
+            dbg(('poke %d/%d got no menu; retrying'):format(attempt, settings.poke_attempts))
+            coroutine.sleep(settings.poke_retry_delay)
+        else
+            return nil, err
+        end
+    end
+    return nil, 'no menu after several pokes'
+end
+
 local function run_one(npc, steps, item)
-    pending_menu = nil
     ctx = { target = nil, target_index = nil, zone = nil, menu_id = nil }
-
-    if not wait_npc_free() then return false, 'NPC did not become available' end
-
     local baseline = count_item(item.id)
-    pending_menu = nil
-    local pok, perr = send_poke(npc)
-    if not pok then return false, perr end
 
-    -- One wait: for the dialog to open at all.
-    local menu, err = wait_menu()
+    local menu, err = poke_until_menu(npc)
     if not menu then return false, err end
 
     ctx.target       = menu.npc       or ctx.target
