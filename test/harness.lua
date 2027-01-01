@@ -127,15 +127,22 @@ end
 
 -- Fake item database ----------------------------------------------------------
 
+-- Modelled as LAZY, metatable-backed, exactly like Windower's resource tables:
+-- pairs() yields NOTHING, but res.items[id] works. A plain table here is what
+-- let the original pairs()-only index ship broken.
+local ITEM_ROWS = {
+    [1001] = { name = "Mercenary Captain's Scythe" },
+    [1002] = { name = 'Musketeer Gun' },
+    [1003] = { name = "Royal Squire's Halberd" },
+    [1004] = { name = "Mercenary Captain's Gloves" },
+    [1005] = { name = 'Combat Caster’s Boomerang' }, -- curly apostrophe
+    [1006] = { name = 'Paisley Scarf' },
+}
+
 local res = {
-    items = {
-        [1001] = { name = "Mercenary Captain's Scythe" },
-        [1002] = { name = 'Musketeer Gun' },
-        [1003] = { name = "Royal Squire's Halberd" },
-        [1004] = { name = "Mercenary Captain's Gloves" },
-        [1005] = { name = 'Combat Caster’s Boomerang' }, -- curly apostrophe
-        [1006] = { name = 'Paisley Scarf' },
-    },
+    items = setmetatable({}, {
+        __index = function(_, k) return ITEM_ROWS[k] end,
+    }),
 }
 
 -- Fake packets ----------------------------------------------------------------
@@ -680,6 +687,13 @@ check('forget removes a recipe', function()
     cmd('forget', 'musketeer gun')
     local joined = table.concat(chat_lines, '\n')
     return joined:find('forgot 1') ~= nil and config_store.recipes['5001'] == nil
+end)
+
+check('diag runs and reports the database shape', function()
+    reset_world()
+    cmd('diag')
+    local joined = table.concat(chat_lines, '\n')
+    return joined:find('res.items is') ~= nil and joined:find('name index') ~= nil, joined
 end)
 
 check('unknown command is handled', function()

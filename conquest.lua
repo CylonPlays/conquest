@@ -49,7 +49,7 @@
 
 _addon.name     = 'conquest'
 _addon.author   = 'CylonPlays'
-_addon.version  = '3.0.1'
+_addon.version  = '3.0.2'
 _addon.commands = { 'conquest', 'cq' }
 
 require('coroutine')   -- installs coroutine.sleep / coroutine.schedule
@@ -188,7 +188,26 @@ end
 -- Conquest rewards are ordinary items, so Windower's own item database already
 -- knows every name. The index is built lazily on first use, not at addon load.
 
-local item_index, item_index_built = nil, false
+local item_index, item_index_built, item_index_count = nil, false, 0
+
+-- Windower's resource tables are not always plain tables. Some are backed by an
+-- __index metamethod that materialises an entry on access, in which case
+-- pairs() sees an EMPTY table even though res.items[id] works perfectly. Index
+-- with pairs() first and fall back to a numeric scan when that finds nothing,
+-- so either shape works.
+local function index_entry(id, it)
+    if type(it) ~= 'table' then return end
+    for _, field in ipairs({ 'name', 'en' }) do
+        local n = it[field]
+        if type(n) == 'string' and #n > 0 then
+            local k = normalize(n)
+            if not item_index[k] then
+                item_index[k] = id
+                item_index_count = item_index_count + 1
+            end
+        end
+    end
+end
 
 local function build_item_index()
     if item_index_built then return end
@@ -200,17 +219,21 @@ local function build_item_index()
         warn('could not read the item database; name lookup is unavailable')
         return
     end
+
+    local scanned = 0
     for id, it in pairs(items) do
-        if type(it) == 'table' then
-            for _, field in ipairs({ 'name', 'en' }) do
-                local n = it[field]
-                if type(n) == 'string' and #n > 0 then
-                    local k = normalize(n)
-                    if not item_index[k] then item_index[k] = id end
-                end
-            end
-        end
+        if type(id) == 'number' then index_entry(id, it) end
+        scanned = scanned + 1
     end
+
+    -- pairs() saw nothing, so the table is lazy-loaded: scan by numeric index.
+    if scanned == 0 then
+        pcall(function()
+            for id = 0, 65535 do index_entry(id, items[id]) end
+        end)
+    end
+
+    dbg(('item index built: %d names'):format(item_index_count))
 end
 
 -- Returns id, display_name  |  nil, reason
@@ -249,7 +272,13 @@ local function resolve_item(query)
             :format(query, #hits, table.concat(shown, ', '), #hits > 6 and ', ...' or '')
     end
 
-    return nil, ('no item matching "%s"'):format(query)
+    if item_index_count == 0 then
+        local ok, items = pcall(function() return res.items end)
+        local t = (ok and type(items)) or 'error'
+        return nil, ('the item database came back empty (res.items is %s) -- run //cq diag'):format(t)
+    end
+    return nil, ('no item matching "%s" (%d names indexed) -- run //cq diag')
+        :format(query, item_index_count)
 end
 
 -- =============================================================================
@@ -638,6 +667,7 @@ local function cmd_help()
     say('  //cq list                  show saved recipes')
     say('  //cq forget <item>         delete a saved recipe')
     say('  //cq find <text>           look a name up in the item database')
+    say('  //cq diag                  dump the item database shape (for bugs)')
     say('  //cq stop                  abort')
     say('  //cq debug on|off          log every packet to conquest.log')
     say('')
@@ -672,6 +702,43 @@ windower.register_event('addon command', function(command, ...)
             end
         end
         if not any then say('no recipes saved yet -- use //cq learn <item>') end
+
+    elseif command == 'diag' then
+        -- Dumps the shape of Windower's item database. Run this if name lookup
+        -- fails; it distinguishes "table is empty", "table is lazy-loaded" and
+        -- "names live in a different field".
+        local rt = type(res)
+        local items = (rt == 'table') and res.items or nil
+        say('res is %s, res.items is %s', rt, type(items))
+
+        if type(items) == 'table' then
+            local n = 0
+            for _, v in pairs(items) do
+                if type(v) == 'table' then n = n + 1 end
+            end
+            say('pairs(res.items) yields %d table entries', n)
+            say('built name index holds %d names', item_index_count)
+
+            -- A direct read succeeds even when pairs() sees nothing, which is
+            -- how a lazy-loaded (metatable) resource table reveals itself.
+            local shown = 0
+            for _, probe in ipairs({ 0, 1, 100, 1000, 4096, 15079, 30000 }) do
+                local ok, v = pcall(function() return items[probe] end)
+                if ok and type(v) == 'table' and shown < 4 then
+                    shown = shown + 1
+                    local fields = {}
+                    for k in pairs(v) do fields[#fields + 1] = tostring(k) end
+                    table.sort(fields)
+                    say('  items[%d] name=%s en=%s', probe,
+                        tostring(v.name), tostring(v.en))
+                    say('    fields: %s', table.concat(fields, ','))
+                end
+            end
+            if shown == 0 then
+                say('  direct reads of items[0..30000] returned nothing')
+            end
+        end
+        say('next: //cq find mercenary')
 
     elseif command == 'find' then
         local id, name_or_err = resolve_item(join_args(args))
