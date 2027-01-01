@@ -719,6 +719,33 @@ end
 -- server queues them. If a step's Menu ID turns out to be stale the send still
 -- goes out with the context we have, which is what a human clicking quickly
 -- would do anyway.
+-- Windower rejects a packet injected from inside a chunk handler, reporting
+-- "another event was called while current event was running". The session
+-- coroutine gets resumed from within the incoming-chunk handler by wait_menu's
+-- polling, so a poke or close issued there was silently dropped.
+--
+-- Queue the outgoing packet instead and flush it from a separate coroutine,
+-- which always runs outside any handler.
+local send_queue = {}
+
+local function queue_outgoing(id, fields)
+    send_queue[#send_queue + 1] = { id = id, fields = fields }
+end
+
+-- Drained by the session loop between steps, never from a handler.
+local function flush_queue()
+    while #send_queue > 0 and not stopped() do
+        local item = table.remove(send_queue, 1)
+        local ok, err = pcall(function()
+            packets.inject(packets.new('outgoing', item.id, item.fields))
+        end)
+        if not ok then
+            dbg(('queued send failed: %s'):format(tostring(err)))
+        end
+        coroutine.sleep(0)
+    end
+end
+
 -- Close an open dialog. 0x052 ("NPC release") does NOT mean the dialog closed
 -- -- it means the NPC stopped walking toward us. The menu window stays open,
 -- and while it is open the server silently ignores a new poke:
@@ -733,20 +760,18 @@ end
 -- unattended instead of requiring a keypress between each purchase.
 local function close_dialog()
     if not (ctx.target and ctx.target_index and ctx.menu_id) then return false end
-    local ok, err = pcall(function()
-        packets.inject(packets.new('outgoing', PKT.OUT_CHOICE, {
-            ['Target']           = ctx.target,
-            ['Option Index']     = 0,
-            ['_unknown1']        = 16384,
-            ['Target Index']     = ctx.target_index,
-            ['Automated Message'] = false,
-            ['_unknown2']        = 0,
-            ['Zone']             = ctx.zone,
-            ['Menu ID']          = ctx.menu_id,
-        }))
-    end)
-    if ok then dbg('out 0x05B close dialog (option=0 unknown1=16384)') end
-    return ok and true or false, err
+    dbg('out 0x05B close dialog (option=0 unknown1=16384)')
+    queue_outgoing(PKT.OUT_CHOICE, {
+        ['Target']           = ctx.target,
+        ['Option Index']     = 0,
+        ['_unknown1']        = 16384,
+        ['Target Index']     = ctx.target_index,
+        ['Automated Message'] = false,
+        ['_unknown2']        = 0,
+        ['Zone']             = ctx.zone,
+        ['Menu ID']          = ctx.menu_id,
+    })
+    return true
 end
 
 -- Poke and wait for the menu, retrying if the poke is ignored.
@@ -770,10 +795,12 @@ local function poke_until_menu(npc)
         -- open is harmless, so do it unconditionally rather than gating on
         -- whether a release packet happened to arrive.
         close_dialog()
+        flush_queue()
 
         pending_menu = nil
         local pok, perr = send_poke(npc)
         if not pok then return nil, perr end
+        flush_queue()
 
         local menu, err = wait_menu()
         if menu then return menu end

@@ -53,6 +53,10 @@ local FAKE_NOW = 0
 os.clock = function() return FAKE_NOW end
 os.time  = function() return 1700000000 end
 
+-- Set while a chunk handler is running, or while a coroutine is resumed from
+-- one. Windower rejects an inject in that window.
+local in_handler = false
+
 -- -----------------------------------------------------------------------------
 -- cooperative scheduler
 -- -----------------------------------------------------------------------------
@@ -62,6 +66,11 @@ os.time  = function() return 1700000000 end
 local threads    = {}
 local sleep_hook = nil
 
+-- Run the scheduler, but model Windower's rule that a coroutine resumed from
+-- inside a chunk handler may not inject. The session coroutine yields on
+-- coroutine.sleep and is resumed here; when a test's sleep_hook feeds a packet,
+-- the addon's handler runs and the coroutine continues inside that callback, so
+-- anything it injects at that moment must be rejected.
 local function resume_all(rounds)
     for _ = 1, rounds or 5000 do
         local alive = false
@@ -72,6 +81,8 @@ local function resume_all(rounds)
                 table.remove(threads, i)
             elseif st == 'suspended' then
                 alive = true
+                -- The scheduler resumes coroutines outside any handler, so this
+                -- is a safe window for injecting.
                 local ok, err = coroutine.resume(co)
                 if not ok then error(err, 0) end
             end
@@ -139,7 +150,14 @@ local windower = {
 }
 
 local fire = function(name, ...)
-    for _, fn in ipairs(handlers[name] or {}) do fn(...) end
+    -- Capture varargs; the inner closure is not itself vararg.
+    local args = { ... }
+    in_handler = true
+    local ok, err = pcall(function()
+        for _, fn in ipairs(handlers[name] or {}) do fn(table.unpack(args)) end
+    end)
+    in_handler = false
+    if not ok then error(err, 0) end
 end
 
 -- Fake world ------------------------------------------------------------------
@@ -196,7 +214,15 @@ local packets = {
         if type(data) == 'table' and data._fields then return data._fields end
         return data
     end,
-    inject = function(p) injected[#injected + 1] = p end,
+    inject = function(p)
+        -- Windower rejects an inject issued while a chunk handler is running:
+        -- "another event was called while current event was running". Model
+        -- that, or the harness cannot catch the class of bug it caused.
+        if in_handler then
+            error('injected from inside a chunk handler', 0)
+        end
+        injected[#injected + 1] = p
+    end,
 }
 
 -- Fake config -----------------------------------------------------------------
