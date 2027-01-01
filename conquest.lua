@@ -49,7 +49,7 @@
 
 _addon.name     = 'conquest'
 _addon.author   = 'CylonPlays'
-_addon.version  = '3.1.5'
+_addon.version  = '3.1.6'
 _addon.commands = { 'conquest', 'cq' }
 
 require('coroutine')   -- installs coroutine.sleep / coroutine.schedule
@@ -740,7 +740,9 @@ local function flush_queue()
             packets.inject(packets.new('outgoing', item.id, item.fields))
         end)
         if not ok then
-            dbg(('queued send failed: %s'):format(tostring(err)))
+            dbg(('queued send FAILED (id 0x%03X): %s'):format(item.id, tostring(err)))
+        else
+            dbg(('queued send ok (id 0x%03X)'):format(item.id))
         end
         coroutine.sleep(0)
     end
@@ -760,8 +762,8 @@ end
 -- unattended instead of requiring a keypress between each purchase.
 local function close_dialog()
     if not (ctx.target and ctx.target_index and ctx.menu_id) then return false end
-    dbg('out 0x05B close dialog (option=0 unknown1=16384)')
-    queue_outgoing(PKT.OUT_CHOICE, {
+
+    local fields = {
         ['Target']           = ctx.target,
         ['Option Index']     = 0,
         ['_unknown1']        = 16384,
@@ -770,7 +772,21 @@ local function close_dialog()
         ['_unknown2']        = 0,
         ['Zone']             = ctx.zone,
         ['Menu ID']          = ctx.menu_id,
-    })
+    }
+
+    -- Dump every field we are about to inject, so it can be diffed field-by-field
+    -- against the player's real Escape packet logged above.
+    local names = {}
+    for k in pairs(fields) do names[#names + 1] = tostring(k) end
+    table.sort(names)
+    local parts = {}
+    for _, k in ipairs(names) do
+        local v = fields[k]
+        parts[#parts + 1] = ('%s=%s(%s)'):format(k, tostring(v), type(v))
+    end
+    dbg(('out 0x05B (addon close) ALL FIELDS: %s'):format(table.concat(parts, ' ')))
+
+    queue_outgoing(PKT.OUT_CHOICE, fields)
     return true
 end
 
@@ -936,9 +952,20 @@ windower.register_event('outgoing chunk', function(id, original, modified, injec
 
     -- send_choice already logs the choices we send; only log the player's own
     -- here, otherwise every injected choice appears twice in the log.
+    --
+    -- Dump EVERY field, not just the three we happen to know about. The whole
+    -- point of this diagnostic is to find a field we are NOT setting that the
+    -- real Escape packet carries, so a partial dump would defeat it.
     if not injected then
-        dbg(('out 0x05B (player) option=%s unknown1=%s menu_id=%s'):format(
-            tostring(p['Option Index']), tostring(p['_unknown1']), tostring(p['Menu ID'])))
+        local names = {}
+        for k in pairs(p) do names[#names + 1] = tostring(k) end
+        table.sort(names)
+        local parts = {}
+        for _, k in ipairs(names) do
+            local v = p[k]
+            parts[#parts + 1] = ('%s=%s(%s)'):format(k, tostring(v), type(v))
+        end
+        dbg(('out 0x05B (player) ALL FIELDS: %s'):format(table.concat(parts, ' ')))
     end
 
     -- While learning we only want choices the player made by hand.
@@ -1074,6 +1101,19 @@ windower.register_event('addon command', function(command, ...)
         stopped_flag, busy = false, false
         pending_menu, learn_active = nil, nil
         say('session state cleared')
+
+    elseif command == 'close' then
+        -- Diagnostic: fire the addon's close packet on demand so it can be
+        -- diffed field-by-field against a real Escape press. Talk to the NPC
+        -- first so a menu has arrived and ctx is populated.
+        if not (ctx.target and ctx.target_index and ctx.menu_id) then
+            warn('no dialog context -- talk to the NPC first, then retry')
+            return
+        end
+        close_dialog()
+        flush_queue()
+        say('addon close packet sent -- see the ALL FIELDS line in the log.')
+        say('now press Escape yourself and compare it to the addon line.')
 
     elseif command == 'debug' then
         local v = (args[1] or ''):lower()
