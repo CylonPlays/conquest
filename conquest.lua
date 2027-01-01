@@ -27,6 +27,15 @@
 --    in  0x052  NPC release
 --    in  0x05C  dialog information
 --
+--  THE ONE THING THAT IS NOT A PACKET
+--  -----------------------------------
+--  Resetting the dialog between purchases cannot be done with an injected
+--  packet. A PacketViewer capture of a real run proved it: an injected 0x05B
+--  byte-identical to a real Escape press gets no server response at all, while
+--  the real keypress gets the menu resent within a second. So the addon presses
+--  Escape through Windower's setkey (see press_escape) and then waits for the
+--  menu packet that comes back.
+--
 --  THE ONE THING YOU NEED TO KNOW
 --  ------------------------------
 --  The 0x032/0x034 menu packets carry the NPC, zone and Menu ID -- but NOT the
@@ -43,13 +52,14 @@
 --  packets at runtime and deliberately NOT stored, so recipes survive relogs,
 --  zoning and respawns. Only the opaque option indices are recorded.
 --
---  NOT YET TESTED IN GAME. `//cq debug on` (the default) logs every packet in
---  and out to conquest.log, so a failure is diagnosable rather than mysterious.
+--  `//cq debug on` (the default) logs every packet in and out to conquest.log.
+--  The packet flow itself was verified against a PacketViewer capture of a real
+--  run; anything the capture could not show is noted at the code that handles it.
 -- =============================================================================
 
 _addon.name     = 'conquest'
 _addon.author   = 'CylonPlays'
-_addon.version  = '3.1.6'
+_addon.version  = '3.2.0'
 _addon.commands = { 'conquest', 'cq' }
 
 require('coroutine')   -- installs coroutine.sleep / coroutine.schedule
@@ -171,12 +181,10 @@ local defaults = {
     poke_attempts = 4,
     -- Pause between poke attempts.
     poke_retry_delay = 1.5,
-    -- Pause between sending the dialog-close and the next poke. The close and
-    -- the poke were firing in the same instant, so the poke could land before
-    -- the client had processed the close and get swallowed. A short beat here
-    -- lets the close take effect first. Tunable because the right value depends
-    -- on how fast the client processes the close.
-    close_poke_delay = 0.5,
+    -- Seconds to wait for the menu the server resends after the Escape reset.
+    -- A real capture shows it arriving within ~1s; this value only costs time
+    -- on the failure path, where the menu never comes.
+    escape_menu_wait = 2.5,
     -- Echo every packet to the log. Leave on until things work.
     debug = true,
 }
@@ -725,131 +733,90 @@ end
 -- server queues them. If a step's Menu ID turns out to be stale the send still
 -- goes out with the context we have, which is what a human clicking quickly
 -- would do anyway.
--- Windower rejects a packet injected from inside a chunk handler, reporting
--- "another event was called while current event was running". The session
--- coroutine gets resumed from within the incoming-chunk handler by wait_menu's
--- polling, so a poke or close issued there was silently dropped.
+-- Outgoing packets are injected straight from the session coroutine. A
+-- PacketViewer capture of a real run shows the direct injections -- the poke
+-- and both recipe choices, including the choices sent right after a menu
+-- packet arrives -- reaching the game. The send queue that used to live here
+-- was a workaround for an injection error that never reproduced once sends
+-- were logged; it is gone, and any send failure is still reported by the
+-- pcalls at the call sites.
+
+-- Reset an open NPC dialog with a REAL Escape keypress.
 --
--- Queue the outgoing packet instead and flush it from a separate coroutine,
--- which always runs outside any handler.
-local send_queue = {}
-
-local function queue_outgoing(id, fields)
-    send_queue[#send_queue + 1] = { id = id, fields = fields }
-end
-
--- Drained by the session loop between steps, never from a handler.
-local function flush_queue()
-    while #send_queue > 0 and not stopped() do
-        local item = table.remove(send_queue, 1)
-        local ok, err = pcall(function()
-            packets.inject(packets.new('outgoing', item.id, item.fields))
-        end)
-        if not ok then
-            dbg(('queued send FAILED (id 0x%03X): %s'):format(item.id, tostring(err)))
-        else
-            dbg(('queued send ok (id 0x%03X)'):format(item.id))
-        end
-        coroutine.sleep(0)
+-- This is the hardest-won fact in the addon. Between purchases the dialog has
+-- to be reset, and the obvious packet approach does not work. A PacketViewer
+-- capture of a real run (2027-01-01) contains the addon's injected close and a
+-- real Escape press with byte-identical payloads:
+--
+--   5B 0A .. 8E 50 0F 01 00 00 00 40 8E 00 00 00 F5 00 FB 7F   (both)
+--
+-- and opposite outcomes:
+--
+--   injected close  -> no server response at all; the window stays open and
+--                      every poke after it is ignored (4 for 4)
+--   real Escape     -> the server resends the menu (0x034) within ~1 second
+--
+-- Same bytes, different delivery: a keypress runs through the client's input
+-- system, which resets the client's own dialog state as well as the wire
+-- traffic; an injected packet does neither. So the close is a keypress after
+-- all -- Windower's setkey, the one place the addon touches the input system.
+-- It stays event-driven: after the Escape the driver waits for the menu packet
+-- the server sends back, never for a fixed timer.
+local function press_escape()
+    local ok, err = pcall(function()
+        -- down, a short beat, up -- a tap the client can actually see.
+        windower.send_command('setkey escape down; wait 0.1; setkey escape up;')
+    end)
+    if not ok then
+        return false, ('could not press Escape: %s'):format(tostring(err))
     end
-end
-
--- Close an open dialog. 0x052 ("NPC release") does NOT mean the dialog closed
--- -- it means the NPC stopped walking toward us. The menu window stays open,
--- and while it is open the server silently ignores a new poke:
---
---   16:16:31  in  0x052 NPC release
---   16:16:31  out 0x01A poke            <- ignored
---   16:16:32  out 0x05B option=0 unknown1=16384   <- player pressed Escape
---   16:16:32  in  0x034 menu            <- now the poke works
---
--- option=0 with unknown1=16384 is the dialog's exit choice, captured from the
--- player's own Escape press. Sending it ourselves is what makes a run of five
--- unattended instead of requiring a keypress between each purchase.
-local function close_dialog(override)
-    local c = override or ctx
-    if not (c and c.target and c.target_index and c.menu_id) then return false end
-
-    local fields = {
-        ['Target']           = c.target,
-        ['Option Index']     = 0,
-        ['_unknown1']        = 16384,
-        ['Target Index']     = c.target_index,
-        ['Automated Message'] = false,
-        ['_unknown2']        = 0,
-        ['Zone']             = c.zone,
-        ['Menu ID']          = c.menu_id,
-    }
-
-    -- Dump every field we are about to inject, so it can be diffed field-by-field
-    -- against the player's real Escape packet logged above.
-    local names = {}
-    for k in pairs(fields) do names[#names + 1] = tostring(k) end
-    table.sort(names)
-    local parts = {}
-    for _, k in ipairs(names) do
-        local v = fields[k]
-        parts[#parts + 1] = ('%s=%s(%s)'):format(k, tostring(v), type(v))
-    end
-    dbg(('out 0x05B (addon close) ALL FIELDS: %s'):format(table.concat(parts, ' ')))
-
-    queue_outgoing(PKT.OUT_CHOICE, fields)
+    dbg('sent Escape to reset the dialog')
     return true
 end
 
--- Poke and wait for the menu, retrying if the poke is ignored.
+-- Open the dialog for the next purchase and return the menu packet.
 --
--- The log shows a poke issued in the same second as an NPC release gets no
--- response at all, while a poke seconds later is answered normally:
---
---   16:13:12  poke -> menu in 1s     (fresh session)
---   16:13:14  release, then poke -> no menu, 10s timeout
---
--- Rather than guess a delay -- an earlier attempt waited a flat 0.5s and the
--- release and the poke landed in the same second, so it gated nothing -- this
--- simply re-pokes when no menu turns up. That handles a ignored poke, a slow
--- NPC, and a genuinely unreachable one without encoding a magic number.
+-- Each attempt: reset any dialog the previous purchase left open with a real
+-- Escape, then wait for the menu the server resends (the capture shows it
+-- arriving within ~1s). If no menu comes -- the dialog was already closed, or
+-- the reset did not take -- fall back to poking the NPC, which opens a fresh
+-- dialog. Retries cover a poke dropped in the same second as an NPC release.
 local function poke_until_menu(npc)
     for attempt = 1, settings.poke_attempts do
         if stopped() then return nil, 'stopped' end
 
         -- A dialog left open by the previous purchase makes the server ignore
-        -- the poke. Close it first. Sending the exit choice when nothing is
-        -- open is harmless, so do it unconditionally rather than gating on
-        -- whether a release packet happened to arrive.
-        local closed = close_dialog()
-        flush_queue()
-        -- Give the client a beat to process the close before poking. The close
-        -- and the poke used to fire in the same instant, so the poke could land
-        -- before the close took effect and get swallowed.
-        if closed and settings.close_poke_delay > 0 then
-            dbg(('waiting %.2fs for the close to process before poking'):format(settings.close_poke_delay))
-            coroutine.sleep(settings.close_poke_delay)
-        end
+        -- the poke. Clear it with a real Escape first.
+        local esc, eerr = press_escape()
+        if not esc then return nil, eerr end
 
+        -- The Escape usually brings the menu straight back on its own. Wait
+        -- for that packet rather than guessing how long the reset takes.
         pending_menu = nil
+        local menu = wait_menu(settings.escape_menu_wait)
+        if menu then return menu end
+
+        -- No menu back yet: poke and wait the full timeout.
         local pok, perr = send_poke(npc)
         if not pok then return nil, perr end
-        flush_queue()
 
-        local menu, err = wait_menu()
+        menu = wait_menu()
         if menu then return menu end
 
         if attempt < settings.poke_attempts then
-            dbg(('poke %d/%d got no menu; retrying'):format(attempt, settings.poke_attempts))
+            dbg(('attempt %d/%d got no menu; retrying'):format(attempt, settings.poke_attempts))
             coroutine.sleep(settings.poke_retry_delay)
         else
-            return nil, err
+            return nil, 'timed out waiting for the NPC menu'
         end
     end
-    return nil, 'no menu after several pokes'
+    return nil, 'no menu after several attempts'
 end
 
 local function run_one(npc, steps, item)
-    -- Deliberately NOT clearing ctx here. The NPC, zone and menu are the same
-    -- across purchases in one run, and close_dialog needs the previous menu's
-    -- context to send the exit choice. Wiping it meant there was nothing to
-    -- close with on the second purchase.
+    -- Deliberately NOT clearing ctx here: send_choice needs the target, zone
+    -- and Menu ID, and they are the same across purchases in one run. (They
+    -- are refreshed from each fresh menu packet anyway.)
     local baseline = count_item(item.id)
 
     local menu, err = poke_until_menu(npc)
@@ -1117,27 +1084,14 @@ windower.register_event('addon command', function(command, ...)
         say('session state cleared')
 
     elseif command == 'close' then
-        -- Diagnostic: fire the addon's close packet on demand so it can be
-        -- diffed field-by-field against a real Escape press. Prefer an active
-        -- purchase's ctx; otherwise fall back to the freshest passive menu,
-        -- which is what you get just by talking to the NPC.
-        local c = ctx
-        if not (c and c.target and c.target_index and c.menu_id) and pending_menu then
-            c = {
-                target       = pending_menu.npc,
-                target_index = pending_menu.npc_index,
-                zone         = pending_menu.zone,
-                menu_id      = pending_menu.menu_id,
-            }
+        -- Reset an open NPC dialog by hand -- the same real-Escape reset a buy
+        -- run uses between purchases. Useful if the dialog is ever stuck.
+        local esc, eerr = press_escape()
+        if not esc then
+            warn('%s', eerr)
+        else
+            say('Escape sent -- the dialog should reset and the NPC menu reappear.')
         end
-        if not (c and c.target and c.target_index and c.menu_id) then
-            warn('no dialog context -- talk to the NPC first, then retry')
-            return
-        end
-        close_dialog(c)
-        flush_queue()
-        say('addon close packet sent -- see the ALL FIELDS line in the log.')
-        say('now press Escape yourself and compare it to the addon line.')
 
     elseif command == 'debug' then
         local v = (args[1] or ''):lower()

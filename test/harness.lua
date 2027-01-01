@@ -99,6 +99,7 @@ end
 local chat_lines  = {}
 local handlers    = {}
 local injected    = {}
+local commands    = {}   -- windower.send_command calls, e.g. the Escape reset
 local saved_confs = 0
 
 -- Keep the addon's log and recipe files out of the repo.
@@ -144,7 +145,7 @@ local windower = {
         handlers[name] = handlers[name] or {}
         table.insert(handlers[name], fn)
     end,
-    send_command = function() end,
+    send_command = function(s) commands[#commands + 1] = s end,
     convert_auto_trans = function(s) return s end,
     ffxi = {},
 }
@@ -318,6 +319,7 @@ local function reset_world()
     threads    = {}
     sleep_hook = nil
     injected   = {}
+    commands   = {}
     chat_lines = {}
     log_lines  = {}
     world.mobs, world.target, world.inv = {}, {}, { [0] = {}, [2] = {} }
@@ -424,14 +426,8 @@ local function choice_summary()
     local out = {}
     for _, p in ipairs(injected) do
         if p._id == 0x05B then
-            -- Skip the exit choice sent before each poke; it is not recipe
-            -- traffic and would otherwise appear between every group.
-            local is_exit = tostring(p._fields['Option Index']) == '0'
-                and tostring(p._fields['_unknown1']) == '16384'
-            if not is_exit then
-                out[#out + 1] = ('%s/%s'):format(
-                    tostring(p._fields['Option Index']), tostring(p._fields['_unknown1']))
-            end
+            out[#out + 1] = ('%s/%s'):format(
+                tostring(p._fields['Option Index']), tostring(p._fields['_unknown1']))
         end
     end
     return table.concat(out, ',')
@@ -584,30 +580,29 @@ check('replays the recipe and buys the right count', function()
 
     resume_all()
 
-    local ids = out_ids()
-    -- expect: poke, choice, choice, poke, choice, choice, poke, choice, choice
-    -- Drop the exit choice the addon sends before each poke; it is not part of
-    -- the recipe and the sequence below is about recipe traffic only.
-    local recipe_ids = {}
-    for idx, pk in ipairs(injected) do
-        local is_exit = pk._id == 0x05B
-            and tostring(pk._fields['Option Index']) == '0'
-            and tostring(pk._fields['_unknown1']) == '16384'
-        if not is_exit then recipe_ids[#recipe_ids + 1] = pk._id end
-    end
-
-    local expect = { 0x1A, 0x5B, 0x5B, 0x1A, 0x5B, 0x5B, 0x1A, 0x5B, 0x5B }
-    if #recipe_ids ~= #expect then
-        return false, ('sent %d recipe packets, expected %d (%s)')
-            :format(#recipe_ids, #expect, table.concat(recipe_ids, ','))
+    -- In this world a menu is always available, so the Escape reset's menu
+    -- wait succeeds and no poke is needed: the traffic is just the recipe.
+    local expect = { 0x5B, 0x5B, 0x5B, 0x5B, 0x5B, 0x5B }
+    if #injected ~= #expect then
+        return false, ('sent %d packets, expected %d (%s)')
+            :format(#injected, #expect, table.concat(out_ids(), ','))
     end
     for i, v in ipairs(expect) do
-        if recipe_ids[i] ~= v then
-            return false, ('packet %d was 0x%X, expected 0x%X'):format(i, recipe_ids[i], v)
+        if injected[i]._id ~= v then
+            return false, ('packet %d was 0x%X, expected 0x%X'):format(i, injected[i]._id, v)
         end
     end
     if choice_summary() ~= '3/16384,12/0,3/16384,12/0,3/16384,12/0' then
         return false, 'wrong choices: ' .. choice_summary()
+    end
+    -- One Escape reset per purchase -- never an injected close packet.
+    if #commands ~= 3 then
+        return false, ('sent %d Escape resets, expected 3'):format(#commands)
+    end
+    for _, c in ipairs(commands) do
+        if not c:find('setkey escape') then
+            return false, 'a reset was not an Escape: ' .. c
+        end
     end
     return true
 end)
@@ -770,55 +765,65 @@ check('buys the full requested count even if some are already held', function()
     end
     resume_all()
 
-    local pokes = 0
-    for _, pk in ipairs(injected) do if pk._id == 0x1A then pokes = pokes + 1 end end
+    local choices = 0
+    for _, pk in ipairs(injected) do
+        if pk._id == 0x05B then choices = choices + 1 end
+    end
     -- "buy 2" must mean two purchases, not "top up to two".
-    return pokes == 2, ('made %d pokes, expected 2'):format(pokes)
+    local joined = table.concat(chat_lines, '\n')
+    if choices ~= 2 then
+        return false, ('made %d choices, expected 2'):format(choices)
+    end
+    if not joined:find('finished') then
+        return false, 'run did not report finished: ' .. joined
+    end
+    return true
 end)
 
-check('closes an open dialog before re-poking', function()
+check('resets an open dialog with a real Escape between purchases', function()
     reset_world()
     add_npc(5001, 'Rabid Wolf, I.M.')
     seed_recipe(5001, 'musketeer gun', 1002, { { option = 1, unknown1 = 0 } })
     cmd('buy', 2, 'musketeer gun')
 
-    -- Model the real behaviour: after a purchase the NPC "releases" but the
-    -- dialog stays open, and a poke is ignored until the exit choice
-    -- (option=0, unknown1=16384) is sent. Without closing it, the run stalls.
-    local closed = false
+    -- Model the real capture: after a purchase the dialog stays open and the
+    -- NPC ignores pokes; only a real Escape resets it, and the server then
+    -- resends the menu. An injected close packet does NOT reset it, so if the
+    -- addon regressed to that, the menu never comes and the run stalls.
     local purchases = 0
+    local needs_escape = false
+    local escapes_seen = 0
     sleep_hook = function()
+        if needs_escape then
+            if #commands > escapes_seen then
+                escapes_seen = #commands
+                needs_escape = false
+                give_menu(5001, 3, 231, 850)
+            end
+            return
+        end
+        give_menu(5001, 3, 231, 850)
         local n = 0
         for _, pk in ipairs(injected) do
             if pk._id == 0x05B then n = n + 1 end
         end
-        local exit_sent = false
-        for _, pk in ipairs(injected) do
-            if pk._id == 0x05B
-               and tostring(pk._fields['Option Index']) == '0'
-               and tostring(pk._fields['_unknown1']) == '16384' then
-                exit_sent = true
-            end
-        end
-
-        -- Second purchase: only answer once the dialog has been closed.
-        if purchases >= 1 and not closed then
-            if exit_sent then closed = true end
-            return
-        end
-
-        give_menu(5001, 3, 231, 850)
         if n > 0 then
             purchases = purchases + 1
+            needs_escape = true
             give_item(1002, purchases)
         end
     end
     resume_all()
 
     local joined = table.concat(chat_lines, '\n')
-    if joined:find('finished') then return true end
-    return false, ('run did not finish 2 purchases; last line: %s'):format(
-        joined:match('[^\n]+$') or '(none)')
+    if not joined:find('finished') then
+        return false, ('run did not finish 2 purchases; last line: %s'):format(
+            joined:match('[^\n]+$') or '(none)')
+    end
+    if #commands < 2 then
+        return false, ('only %d Escape resets; expected one per purchase'):format(#commands)
+    end
+    return true
 end)
 
 check('re-pokes when the NPC ignores a poke', function()

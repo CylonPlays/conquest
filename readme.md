@@ -14,14 +14,20 @@ press Down, wait 0.1 seconds, and hope the menu was where it expected. That
 broke under lag, broke with FastCS, and needed a whole duplicate file
 (`conquest30fps.lua`) purely to retune the delays.
 
-**3.0 drives the NPC through the game's dialog packets instead.** There are no
-keypresses, no input blocking, and no guessed delay between actions. The addon
-advances only when a real packet arrives, so lag makes it *wait* rather than
-break. `conquest30fps.lua` is gone — there are no timings left to tune.
+**3.0 drives the NPC through the game's dialog packets instead.** There is no
+input blocking and no guessed delay between actions. The addon advances only
+when a real packet arrives, so lag makes it *wait* rather than break.
+`conquest30fps.lua` is gone — there are no timings left to tune.
 
-| | old (2.x) | new (3.0) |
+The one exception: resetting the dialog between purchases is a **real Escape
+keypress** (via Windower's `setkey`). A PacketViewer capture proved an injected
+packet cannot do it — a byte-identical `0x05B` gets no response from the client,
+while a real keypress resets the dialog and the server resends the menu within
+a second. Everything else — poking, choices, success detection — is packets.
+
+| | old (2.x) | new (3.0+) |
 |---|---|---|
-| Method | simulated keypresses | dialog packets |
+| Method | simulated keypress sequence | dialog packets + one Escape reset |
 | Timing | hardcoded sleeps everywhere | event-driven; timeouts only detect failure |
 | Lag | breaks | waits |
 | FastCS | incompatible | unaffected |
@@ -102,13 +108,13 @@ You can also buy by item id if you prefer: `//cq buy 5 15079`.
 //cq buy 10 <item>
       |
       v
-  poke NPC ............ outgoing 0x01A
-      |
+  reset dialog ....... real Escape keypress   <- clears the previous purchase's
+      |                                         window; the server resends the menu
       v
-  menu arrives ........ incoming 0x032 / 0x034   <- carries NPC, zone, Menu ID
-      |
+  wait for menu ...... incoming 0x032 / 0x034  <- carries NPC, zone, Menu ID
+      |                  (or poke the NPC, out 0x01A, if none arrives)
       v
-  send choice ......... outgoing 0x05B          <- the recorded option numbers
+  send choice ......... outgoing 0x05B         <- the recorded option numbers
       |
       +----------------> repeat for each recorded step
       |
@@ -144,6 +150,11 @@ Check the game's own dialog text.
 path than you are replaying. `//cq forget <item>`, then `//cq learn` it again
 and buy it the way you actually want it.
 
+**The NPC dialog seems stuck** — `//cq close` presses Escape for you, which is
+the only thing that resets an open dialog (an injected packet cannot; see
+*What changed*). If a run is stuck, this is also the first thing to try before
+`//cq reset`.
+
 ---
 
 ## Development
@@ -157,8 +168,9 @@ npm install
 node run.js
 ```
 
-25 tests cover name resolution, recipe learning, recipe replay, the packet
-sequence, timeouts, inventory guards, the stop path, and the error handler.
+32 tests cover name resolution, recipe learning, recipe replay, the packet
+sequence, the Escape reset between purchases, timeouts, inventory guards, the
+stop path, and the error handler.
 
 > **These tests do not prove the addon works in game.** They verify the logic
 > and the packet plumbing against the documented packet contract. The packet

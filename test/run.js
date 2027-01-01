@@ -21,6 +21,10 @@ function loadFengari() {
 const { lua, lauxlib, lualib, to_luastring, to_jsstring } = loadFengari();
 
 const repoRoot = path.resolve(__dirname, '..');
+// The harness falls back to a relative 'conquest.lua' when no addon path is
+// passed through, so run everything from the repo root regardless of where
+// node was invoked from.
+process.chdir(repoRoot);
 const harness = path.join(__dirname, 'harness.lua');
 
 const L = lauxlib.luaL_newstate();

@@ -6,6 +6,6 @@
     "test": "node run.js"
   },
   "dependencies": {
-    "fengari": "^3.1.0"
+    "fengari": "^0.1.5"
   }
 }
