@@ -1,340 +1,724 @@
-_addon.name = 'conquest'
-_addon.author = 'CylonPlays'
-_addon.version = '2.0'
-_addon.commands = {'conquest', 'cq'}
+-- =============================================================================
+--  conquest 3.0  --  automated Conquest point purchases for FFXI (Windower 4)
+--
+--  Original keystroke addon by CylonPlays. This version drives the NPC through
+--  the game's dialog packets instead of faking keypresses.
+--
+--  WHY
+--  ---
+--  The old version pressed Enter/Down/Up on a fixed timer and hoped the menu was
+--  where it expected. That breaks under lag, breaks with FastCS, and needed a
+--  whole duplicate file (conquest30fps.lua) just to retune the delays.
+--
+--  This version advances only when a *packet arrives*. There are no keypresses,
+--  no input blocking, and no guessed delay between actions. Timeouts exist only
+--  to detect failure, never to pace work.
+--
+--  PACKET CONTRACT
+--  ---------------
+--  Cross-checked against two independently working addons -- Brax's Sparks.lua
+--  and DiscipleOfEris' NpcInteract.lua -- which agree on all of the below:
+--
+--    out 0x01A  poke NPC        { Target, Target Index, Category=0, Param=0 }
+--    in  0x032  NPC menu        { NPC, NPC Index, Zone, Menu ID }   (interact 1)
+--    in  0x034  NPC menu        { NPC, NPC Index, Zone, Menu ID }   (interact 2)
+--    out 0x05B  choose option   { Target, Option Index, _unknown1, Target Index,
+--                                 Automated Message, _unknown2, Zone, Menu ID }
+--    in  0x052  NPC release
+--    in  0x05C  dialog information
+--
+--  THE ONE THING YOU NEED TO KNOW
+--  ------------------------------
+--  The 0x032/0x034 menu packets carry the NPC, zone and Menu ID -- but NOT the
+--  text of the menu options. There is no way to read "I want to spend my
+--  conquest points" off the wire. So the option indices for each step must be
+--  captured once per NPC+item.
+--
+--  `//cq learn` does that for you: it watches the packets *you* send while you
+--  buy the item by hand, then watches your inventory. When the item lands it
+--  knows which sequence of choices bought it, and saves that. You never read a
+--  hex value or guess an index.
+--
+--  Everything else -- NPC id, NPC index, zone, Menu ID -- is resolved live from
+--  packets at runtime and deliberately NOT stored, so recipes survive relogs,
+--  zoning and respawns. Only the opaque option indices are recorded.
+--
+--  NOT YET TESTED IN GAME. `//cq debug on` (the default) logs every packet in
+--  and out to conquest.log, so a failure is diagnosable rather than mysterious.
+-- =============================================================================
 
-local active = false
+_addon.name     = 'conquest'
+_addon.author   = 'CylonPlays'
+_addon.version  = '3.0'
+_addon.commands = { 'conquest', 'cq' }
 
--- ============================================================================
--- SEQUENCE FUNCTIONS (Custom keypress lists)
--- ============================================================================
+require('logger')
+require('coroutine')
+require('config')
+local packets = require('packets')
+local res     = require('resources')
 
--- Windurst sequence
-local function run_windurst_sequence()
-    windower.send_command('input /targetnpc;')
-    coroutine.sleep(2.0)
-    if not active then return false end
-    
-    windower.send_command('setkey enter down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey enter up;')
-    coroutine.sleep(2.0)
-    if not active then return false end
-    
-    windower.send_command('setkey down down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey down up;')
-    coroutine.sleep(0.1)
-    if not active then return false end
-    
-    windower.send_command('setkey enter down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey enter up;')
-    coroutine.sleep(2.0)
-    if not active then return false end
-    
-    windower.send_command('setkey down down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey down up;')
-    coroutine.sleep(0.1)
-    if not active then return false end
-    
-    windower.send_command('setkey down down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey down up;')
-    coroutine.sleep(0.1)
-    if not active then return false end
-    
-    windower.send_command('setkey down down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey down up;')
-    coroutine.sleep(0.4)
-    if not active then return false end
-    
-    windower.send_command('setkey enter down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey enter up;')
-    coroutine.sleep(0.4)
-    if not active then return false end
-    
-    windower.send_command('setkey enter down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey enter up;')
-    coroutine.sleep(3.0)
-    if not active then return false end
-    
-    windower.send_command('setkey enter down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey enter up;')
-    coroutine.sleep(0.4)
-    if not active then return false end
-    
-    windower.send_command('setkey up down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey up up;')
-    coroutine.sleep(0.4)
-    if not active then return false end
-    
-    windower.send_command('setkey enter down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey enter up;')
-	coroutine.sleep(0.1)
-    
-    return true 
+-- Windower runs on LuaJIT (5.1), where unpack is a global; newer Lua moved it
+-- into the table. Support both so the offline test suite can use the same code.
+local unpack = table.unpack or unpack
+
+-- =============================================================================
+-- PACKET IDS
+-- =============================================================================
+
+local PKT = {
+    IN_MENU_1  = 0x032,  -- NPC interaction response ("interact 1")
+    IN_MENU_2  = 0x034,  -- NPC interaction response ("interact 2")
+    IN_RELEASE = 0x052,  -- NPC released us
+    IN_DIALOG  = 0x05C,  -- dialog information
+    OUT_POKE   = 0x01A,  -- poke an NPC / start an interaction
+    OUT_CHOICE = 0x05B,  -- pick a dialog option
+}
+
+local NPC_INTERACTION_CATEGORY = 0
+
+-- =============================================================================
+-- SETTINGS
+-- =============================================================================
+
+local defaults = {
+    -- Recipes captured by `//cq learn`, rewritten at runtime:
+    --   recipes[npc_id][item_key] = { item_id, item_name, npc_name, steps }
+    recipes = {},
+
+    -- Seconds to wait for the next menu packet before giving up on a step.
+    menu_timeout = 10,
+    -- Seconds to wait for the item to appear after the final choice.
+    item_timeout = 20,
+    -- Seconds to wait for a human to finish a manual purchase while learning.
+    learn_timeout = 180,
+    -- Courtesy pause between two items. The state machine does not need it.
+    gap = 1.0,
+    -- Echo every packet to conquest.log. Leave on until things work.
+    debug = true,
+}
+
+local settings = config.load(defaults)
+
+-- =============================================================================
+-- RUNTIME STATE
+-- =============================================================================
+
+local stopped_flag = false
+local busy         = false   -- a session coroutine owns the NPC right now
+local pending_menu = nil     -- most recent 0x032/0x034, consumed by the driver
+local learn_active = nil     -- { item, baseline, recorded, deadline }
+
+local ctx = { target = nil, target_index = nil, zone = nil, menu_id = nil }
+
+-- =============================================================================
+-- UTILITIES
+-- =============================================================================
+
+local function now() return os.clock() end
+
+local function stopped() return stopped_flag end
+
+local function say(fmt, ...)
+    local msg = select('#', ...) > 0 and string.format(fmt, ...) or fmt
+    windower.add_to_chat(207, 'cq: ' .. msg)
+    logger.log(msg)
 end
 
--- San d'Oria sequence
-local function run_sandoria_sequence()
-    windower.send_command('input /targetnpc;')
-    coroutine.sleep(2.0)
-    if not active then return false end
-    
-    windower.send_command('setkey enter down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey enter up;')
-    coroutine.sleep(2.0)
-    if not active then return false end
-    
-    windower.send_command('setkey down down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey down up;')
-    coroutine.sleep(0.1)
-    if not active then return false end
-    
-    windower.send_command('setkey enter down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey enter up;')
-    coroutine.sleep(2.0)
-    if not active then return false end
-    
-    windower.send_command('setkey down down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey down up;')
-    coroutine.sleep(0.1)
-    if not active then return false end
-    
-    windower.send_command('setkey down down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey down up;')
-    coroutine.sleep(0.1)
-    if not active then return false end
-    
-    windower.send_command('setkey down down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey down up;')
-    coroutine.sleep(0.4)
-    if not active then return false end
-    
-    windower.send_command('setkey enter down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey enter up;')
-    coroutine.sleep(0.4)
-    if not active then return false end
-    
-    windower.send_command('setkey enter down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey enter up;')
-    coroutine.sleep(3.0)
-    if not active then return false end
-    
-    windower.send_command('setkey enter down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey enter up;')
-    coroutine.sleep(0.4)
-    if not active then return false end
-    
-    windower.send_command('setkey up down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey up up;')
-    coroutine.sleep(0.4)
-    if not active then return false end
-    
-    windower.send_command('setkey enter down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey enter up;')
-	coroutine.sleep(0.1)
-    
-    return true 
+local function warn(fmt, ...)
+    local msg = select('#', ...) > 0 and string.format(fmt, ...) or fmt
+    windower.add_to_chat(167, 'cq: ' .. msg)
+    logger.log('WARN ' .. msg)
 end
 
--- Bastok sequence
-local function run_bastok_sequence()
-    windower.send_command('input /targetnpc;')
-    coroutine.sleep(2.0)
-    if not active then return false end
-    
-    windower.send_command('setkey enter down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey enter up;')
-    coroutine.sleep(2.0)
-    if not active then return false end
-    
-    windower.send_command('setkey down down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey down up;')
-    coroutine.sleep(0.1)
-    if not active then return false end
-    
-    windower.send_command('setkey enter down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey enter up;')
-    coroutine.sleep(2.0)
-    if not active then return false end
-    
-    windower.send_command('setkey down down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey down up;')
-    coroutine.sleep(0.1)
-    if not active then return false end
-    
-    windower.send_command('setkey down down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey down up;')
-    coroutine.sleep(0.1)
-    if not active then return false end
-    
-    windower.send_command('setkey down down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey down up;')
-    coroutine.sleep(0.4)
-    if not active then return false end
-	
-	windower.send_command('setkey down down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey down up;')
-    coroutine.sleep(0.1)
-    if not active then return false end
-	
-	windower.send_command('setkey down down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey down up;')
-    coroutine.sleep(0.1)
-    if not active then return false end
-    
-    windower.send_command('setkey enter down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey enter up;')
-    coroutine.sleep(0.4)
-    if not active then return false end
-	
-	windower.send_command('setkey down down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey down up;')
-    coroutine.sleep(0.1)
-    if not active then return false end
-
-	windower.send_command('setkey down down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey down up;')
-    coroutine.sleep(0.1)
-    if not active then return false end
-
-	windower.send_command('setkey down down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey down up;')
-    coroutine.sleep(0.1)
-    if not active then return false end
-
-	windower.send_command('setkey down down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey down up;')
-    coroutine.sleep(0.1)
-    if not active then return false end
-
-	windower.send_command('setkey down down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey down up;')
-    coroutine.sleep(0.1)
-    if not active then return false end
-
-    windower.send_command('setkey enter down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey enter up;')
-    coroutine.sleep(3.0)
-    if not active then return false end
-    
-    windower.send_command('setkey enter down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey enter up;')
-    coroutine.sleep(0.4)
-    if not active then return false end
-    
-    windower.send_command('setkey up down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey up up;')
-    coroutine.sleep(0.4)
-    if not active then return false end
-    
-    windower.send_command('setkey enter down;')
-    coroutine.sleep(0.1)
-    windower.send_command('setkey enter up;')
-	coroutine.sleep(0.1)
-    
-    return true 
+local function fail(fmt, ...)
+    local msg = select('#', ...) > 0 and string.format(fmt, ...) or fmt
+    windower.add_to_chat(167, 'cq: ' .. msg)
+    logger.error(msg)
 end
 
-
--- ============================================================================
--- CORE ENGINE & LOOP HANDLER
--- ============================================================================
-
-local function execute_engine(target_sequence, sequence_name, loop_count)
-    active = true
-    windower.add_to_chat(207, 'Conquest: Running ' .. sequence_name:upper() .. ' for ' .. loop_count .. ' iterations.')
-    
-    for i = 1, loop_count do
-        if not active then break end
-        windower.add_to_chat(207, 'Conquest (' .. sequence_name .. ') Cycle: ' .. i .. '/' .. loop_count)
-
-        local success = target_sequence()
-        if not success or not active then break end
-        
-        coroutine.sleep(3.5) 
+local function dbg(...)
+    if not settings.debug then return end
+    local parts = {}
+    for i = 1, select('#', ...) do
+        local v = select(i, ...)
+        parts[i] = (type(v) == 'table') and table.concat(v, ' ') or tostring(v)
     end
-    
-    active = false
-    windower.add_to_chat(207, 'Conquest: Process finished or stopped.')
+    logger.log(table.concat(parts, ' '))
 end
 
+-- Collapse whitespace, lowercase, unify curly quotes. Conquest item names are
+-- full of apostrophes that the wiki renders as U+2019 but people type as U+0027.
+-- Each curly quote is replaced as a whole UTF-8 sequence; stripping the raw
+-- bytes individually would eat unrelated multibyte characters too.
+local function normalize(s)
+    s = tostring(s or ''):lower()
+    s = s:gsub('\226\128\153', "'") -- right single quote  (the common case)
+    s = s:gsub('\226\128\152', "'") -- left single quote
+    s = s:gsub('\226\128\162', "'") -- modifier letter apostrophe
+    s = s:gsub('[^%w%s\']+', ' ')
+    s = s:gsub('%s+', ' ')
+    return (s:gsub('^%s*(.-)%s*$', '%1'))
+end
 
--- ============================================================================
--- COMMAND REGISTRATION
--- ============================================================================
+-- =============================================================================
+-- ITEM RESOLUTION
+-- =============================================================================
+-- Conquest rewards are ordinary items, so Windower's own item database already
+-- knows every name. The index is built lazily on first use, not at addon load.
+
+local item_index, item_index_built = nil, false
+
+local function build_item_index()
+    if item_index_built then return end
+    item_index_built = true
+    item_index = {}
+
+    local ok, items = pcall(function() return res.items end)
+    if not ok or type(items) ~= 'table' then
+        warn('could not read the item database; name lookup is unavailable')
+        return
+    end
+    for id, it in pairs(items) do
+        if type(it) == 'table' then
+            for _, field in ipairs({ 'name', 'en' }) do
+                local n = it[field]
+                if type(n) == 'string' and #n > 0 then
+                    local k = normalize(n)
+                    if not item_index[k] then item_index[k] = id end
+                end
+            end
+        end
+    end
+end
+
+-- Returns id, display_name  |  nil, reason
+local function resolve_item(query)
+    build_item_index()
+
+    local numeric = tonumber(query)
+    if numeric then
+        local ok, it = pcall(function() return res.items[numeric] end)
+        if ok and type(it) == 'table' then return numeric, (it.name or it.en or tostring(numeric)) end
+        return nil, ('no item with id %s'):format(tostring(query))
+    end
+
+    local key = normalize(query)
+    if key == '' then return nil, 'empty item name' end
+
+    if item_index and item_index[key] then
+        local id = item_index[key]
+        local ok, it = pcall(function() return res.items[id] end)
+        if ok and type(it) == 'table' then return id, (it.name or it.en or tostring(id)) end
+        return id, tostring(id)
+    end
+
+    -- Substring fallback, but only when it is unambiguous.
+    local hits = {}
+    for name, id in pairs(item_index or {}) do
+        if name:find(key, 1, true) then hits[#hits + 1] = { name = name, id = id } end
+    end
+    if #hits == 1 then
+        return hits[1].id, hits[1].name
+    elseif #hits > 1 then
+        table.sort(hits, function(a, b) return a.name < b.name end)
+        local shown = {}
+        for i = 1, math.min(6, #hits) do shown[i] = hits[i].name end
+        return nil, ('"%s" is ambiguous (%d matches): %s%s')
+            :format(query, #hits, table.concat(shown, ', '), #hits > 6 and ', ...' or '')
+    end
+
+    return nil, ('no item matching "%s"'):format(query)
+end
+
+-- =============================================================================
+-- INVENTORY
+-- =============================================================================
+
+local BAGS = { 0, 2, 3, 4 } -- inventory, satchel, sack, case
+
+-- Count every copy of an item id across readable bags. Conquest weapons do not
+-- stack, so ten Musketeer Guns means ten slots -- a count delta is the only
+-- reliable success signal, and it works for stackable goods too.
+local function count_item(item_id)
+    local total = 0
+    for _, bag in ipairs(BAGS) do
+        local ok, items = pcall(windower.ffxi.get_items, bag)
+        if ok and type(items) == 'table' then
+            for _, slot in pairs(items) do
+                if type(slot) == 'table' and slot.id == item_id then
+                    total = total + (slot.count or 1)
+                end
+            end
+        end
+    end
+    return total
+end
+
+local function free_slots()
+    local n = 0
+    local ok, items = pcall(windower.ffxi.get_items, 0)
+    if ok and type(items) == 'table' then
+        for _, entry in pairs(items) do
+            if type(entry) ~= 'table' or (entry.id or 0) == 0 then n = n + 1 end
+        end
+    end
+    return n
+end
+
+-- =============================================================================
+-- NPC LOOKUP
+-- =============================================================================
+-- Nobody should have to type an NPC name. Prefer whoever is targeted; fall back
+-- to the closest NPC in range.
+
+local function find_npc(name)
+    local wanted = name and normalize(name) or nil
+
+    local target = windower.ffxi.get_mob_by_target('t')
+    if type(target) == 'table' and target.is_npc and target.id then
+        if not wanted or normalize(target.name):find(wanted, 1, true) then
+            return target
+        end
+    end
+
+    local me = windower.ffxi.get_mob_by_target('me')
+    local best, best_dist
+    for _, mob in pairs(windower.ffxi.get_mob_array() or {}) do
+        if type(mob) == 'table' and mob.id and mob.is_npc then
+            local d = 99999
+            if me and me.x and mob.x then
+                local dx, dy = mob.x - me.x, mob.y - me.y
+                d = math.sqrt(dx * dx + dy * dy)
+            end
+            if d < 10 then
+                local match = (not wanted) or normalize(mob.name or ''):find(wanted, 1, true) ~= nil
+                if match and (not best_dist or d < best_dist) then
+                    best, best_dist = mob, d
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- =============================================================================
+-- PACKET SENDING
+-- =============================================================================
+
+local function send_poke(npc)
+    dbg(('out 0x01A poke %s (id %s, idx %s)'):format(tostring(npc.name), tostring(npc.id), tostring(npc.index)))
+    packets.inject(packets.new('outgoing', PKT.OUT_POKE, {
+        ['Target']       = npc.id,
+        ['Target Index'] = npc.index,
+        ['Category']     = NPC_INTERACTION_CATEGORY,
+        ['Param']        = 0,
+    }))
+end
+
+-- Only the two opaque values come from the recipe. Target, Target Index, Zone
+-- and Menu ID all come from the menu packet that just arrived, so a recipe
+-- cannot go stale when the NPC respawns or you relog.
+local function send_choice(step, i, total)
+    if not (ctx.target and ctx.target_index and ctx.menu_id) then
+        return false, 'no menu context'
+    end
+    dbg(('out 0x05B choice %d/%d option=%s unknown1=%s menu_id=%s'):format(
+        i, total, tostring(step.option), tostring(step.unknown1), tostring(ctx.menu_id)))
+
+    packets.inject(packets.new('outgoing', PKT.OUT_CHOICE, {
+        ['Target']           = ctx.target,
+        ['Option Index']     = step.option,
+        ['_unknown1']        = step.unknown1,
+        ['Target Index']     = ctx.target_index,
+        ['Automated Message'] = false,
+        ['_unknown2']        = 0,
+        ['Zone']             = ctx.zone,
+        ['Menu ID']          = ctx.menu_id,
+    }))
+    return true
+end
+
+-- =============================================================================
+-- MENU WAITING
+-- =============================================================================
+-- The driver sleeps in short slices purely to notice that a menu packet has
+-- landed. It never advances on elapsed time, which is the whole point.
+
+local function wait_menu(timeout)
+    local deadline = now() + (timeout or settings.menu_timeout)
+    while not stopped() do
+        if pending_menu then
+            local m = pending_menu
+            pending_menu = nil
+            return m
+        end
+        if now() > deadline then return nil, 'timed out waiting for the NPC menu' end
+        coroutine.sleep(0.05)
+    end
+    return nil, 'stopped'
+end
+
+local function wait_item(item_id, baseline, timeout)
+    local deadline = now() + (timeout or settings.item_timeout)
+    while not stopped() do
+        if count_item(item_id) > baseline then return true end
+        if now() > deadline then return false, 'no item received' end
+        coroutine.sleep(0.25)
+    end
+    return false, 'stopped'
+end
+
+-- =============================================================================
+-- RECIPES
+-- =============================================================================
+
+local function recipe_key(npc_id, item_name)
+    return tostring(npc_id), normalize(item_name)
+end
+
+local function get_recipe(npc_id, item_name)
+    local by_npc = settings.recipes[recipe_key(npc_id)]
+    if not by_npc then return nil end
+    return by_npc[recipe_key(npc_id, item_name)] or by_npc[normalize(item_name)]
+end
+
+local function save_recipe(npc_id, npc_name, item, recorded)
+    local nk, ik = recipe_key(npc_id, item.name)
+    settings.recipes[nk] = settings.recipes[nk] or {}
+
+    local steps = {}
+    for i, s in ipairs(recorded) do
+        steps[i] = { option = s.option, unknown1 = s.unknown1 }
+    end
+
+    settings.recipes[nk][ik] = {
+        item_id   = item.id,
+        item_name = item.name,
+        npc_name  = npc_name,
+        steps     = steps,
+        captured  = os.time(),
+    }
+    config.save(settings)
+    return #steps
+end
+
+-- =============================================================================
+-- SESSIONS
+-- =============================================================================
+
+-- One purchase: poke, walk the recipe, confirm the item landed.
+local function run_one(npc, steps, item)
+    pending_menu = nil
+    ctx = { target = nil, target_index = nil, zone = nil, menu_id = nil }
+
+    local baseline = count_item(item.id)
+    send_poke(npc)
+
+    for i, step in ipairs(steps) do
+        local menu, err = wait_menu()
+        if not menu then return false, err end
+
+        ctx.target       = menu.npc       or ctx.target
+        ctx.target_index = menu.npc_index or ctx.target_index
+        ctx.zone         = menu.zone      or ctx.zone
+        ctx.menu_id      = menu.menu_id   or ctx.menu_id
+
+        local ok, serr = send_choice(step, i, #steps)
+        if not ok then return false, serr end
+    end
+
+    -- Final choice sent. The purchase either produced the item or it did not.
+    return wait_item(item.id, baseline, settings.item_timeout)
+end
+
+-- `count` means "buy this many", not "end up holding this many" -- so re-running
+-- after an interrupted run tops you up rather than silently doing nothing.
+local function buy_session(item, count, recipe, npc)
+    local steps = recipe.steps or {}
+    if #steps == 0 then
+        fail('recipe for "%s" has no steps -- re-run //cq learn', item.name)
+        return
+    end
+
+    local acquired = 0
+    for n = 1, count do
+        if stopped() then break end
+
+        local room = free_slots()
+        if room <= 0 then
+            fail('inventory is full -- free up space and run it again')
+            break
+        end
+
+        local ok, err = run_one(npc, steps, item)
+        if not ok then
+            -- A stop is not a failure; anything else is worth reporting.
+            if err ~= 'stopped' then fail('%s -- bought %d of %d', err, acquired, count) end
+            break
+        end
+
+        acquired = acquired + 1
+        say('bought %d/%d  %s', acquired, count, item.name)
+        if n < count then coroutine.sleep(settings.gap) end
+    end
+
+    if acquired == count then
+        say('finished -- %d x %s', acquired, item.name)
+    elseif acquired > 0 then
+        say('bought %d of %d %s', acquired, count, item.name)
+    end
+end
+
+-- Record a recipe by watching a human buy the item once.
+local function learn_session(item)
+    local baseline = count_item(item.id)
+    learn_active = {
+        item     = item,
+        baseline = baseline,
+        recorded = {},
+        deadline = now() + settings.learn_timeout,
+    }
+
+    say('learning "%s" -- buy it at the NPC by hand, exactly how you want it bought.', item.name)
+    say('every choice you make is being recorded; I will save it when the item lands.')
+
+    local ok = true
+    while not stopped() do
+        if count_item(item.id) > baseline then break end
+        if now() > learn_active.deadline then
+            ok = false
+            break
+        end
+        coroutine.sleep(0.2)
+    end
+
+    local recorded = learn_active.recorded
+    local npc_id   = learn_active.npc_id
+    learn_active = nil
+
+    if stopped() then
+        warn('learning cancelled')
+        return
+    end
+    if not ok then
+        warn('timed out without receiving "%s" -- nothing saved', item.name)
+        return
+    end
+    if #recorded == 0 then
+        warn('saw no menu choices -- nothing saved. Did you actually talk to the NPC?')
+        return
+    end
+
+    -- The NPC is whichever one the player actually sent choices to, which is
+    -- more reliable than guessing from proximity.
+    local npc = npc_id and windower.ffxi.get_mob_by_id(npc_id) or find_npc()
+    local n = save_recipe(npc_id or (npc and npc.id), npc and npc.name, item, recorded)
+    say('saved %d step(s) for "%s". Now try: //cq buy 1 %s', n, item.name, item.name)
+end
+
+-- =============================================================================
+-- CHUNK HANDLERS
+-- =============================================================================
+
+windower.register_event('outgoing chunk', function(id, original, modified, injected, blocked)
+    if id ~= PKT.OUT_CHOICE then return end
+
+    local ok, p = pcall(packets.parse, 'outgoing', modified)
+    if not ok or type(p) ~= 'table' then return end
+
+    dbg(('out 0x05B %s option=%s unknown1=%s menu_id=%s'):format(
+        injected and '(injected)' or '(player)',
+        tostring(p['Option Index']), tostring(p['_unknown1']), tostring(p['Menu ID'])))
+
+    -- While learning we only want choices the player made by hand.
+    if learn_active and not injected then
+        learn_active.recorded[#learn_active.recorded + 1] = {
+            option   = p['Option Index'],
+            unknown1 = p['_unknown1'],
+        }
+        -- Remember which NPC they were talking to, so the recipe is keyed to it.
+        learn_active.npc_id = learn_active.npc_id or p['Target']
+        dbg(('learn: recorded choice #%d'):format(#learn_active.recorded))
+    end
+end)
+
+windower.register_event('incoming chunk', function(id, data, modified, injected, blocked)
+    if id ~= PKT.IN_MENU_1 and id ~= PKT.IN_MENU_2 then return end
+
+    local ok, p = pcall(packets.parse, 'incoming', modified)
+    if not ok or type(p) ~= 'table' then return end
+
+    -- Always keep the freshest menu; the driver consumes it when it is ready.
+    pending_menu = {
+        npc       = p['NPC'],
+        npc_index = p['NPC Index'],
+        zone      = p['Zone'],
+        menu_id   = p['Menu ID'],
+    }
+
+    dbg(('in 0x%03X menu npc=%s idx=%s zone=%s menu_id=%s'):format(
+        id, tostring(p['NPC']), tostring(p['NPC Index']),
+        tostring(p['Zone']), tostring(p['Menu ID'])))
+end)
+
+windower.register_event('incoming chunk', function(id, data, modified, injected, blocked)
+    if id == PKT.IN_RELEASE then dbg('in 0x052 NPC release')
+    elseif id == PKT.IN_DIALOG then dbg('in 0x05C dialog information') end
+end)
+
+-- =============================================================================
+-- COMMANDS
+-- =============================================================================
+
+local function join_args(args, from)
+    local parts = {}
+    for i = from or 1, #args do parts[#parts + 1] = tostring(args[i]) end
+    return table.concat(parts, ' ')
+end
+
+-- Accepts "10 mercenary captain's scythe" and "mercenary captain's scythe 10".
+local function split_count(args)
+    local raw = join_args(args)
+    local first = tonumber(args[1])
+    if first then return join_args(args, 2), first end
+
+    local head, tail = raw:match('^(.-)%s+(%d+)$')
+    if head and tail then return head, tonumber(tail) end
+    return raw, 1
+end
+
+local function start(fn, ...)
+    if busy then
+        warn('already running -- //cq stop first')
+        return
+    end
+    busy = true
+    stopped_flag = false
+
+    -- Capture the varargs here; the scheduled closure is not itself vararg.
+    local args = { ... }
+    coroutine.schedule(function()
+        local ok, err = pcall(fn, unpack(args))
+        if not ok then
+            fail('internal error: %s', tostring(err))
+            logger.log(debug.traceback())
+        end
+        busy, stopped_flag = false, false
+        pending_menu = nil
+        learn_active = nil
+    end, 0)
+end
+
+local function cmd_help()
+    say('conquest 3.0 -- packet-driven Conquest purchases')
+    say('  //cq buy <count> <item>    buy from the NPC you have targeted')
+    say('  //cq learn <item>          record a recipe by buying it once by hand')
+    say('  //cq list                  show saved recipes')
+    say('  //cq forget <item>         delete a saved recipe')
+    say('  //cq find <text>           look a name up in the item database')
+    say('  //cq stop                  abort')
+    say('  //cq debug on|off          log every packet to conquest.log')
+    say('')
+    say('No recipe yet? Run //cq learn first -- then //cq buy works forever.')
+end
 
 windower.register_event('addon command', function(command, ...)
-    local args = {...}
-    command = command and command:lower() or nil
-    
-    if command == 'start' then
-        if active then
-            windower.add_to_chat(167, 'Conquest is already running!')
+    local args = { ... }
+    command = command and command:lower() or 'help'
+
+    if command == 'help' then
+        cmd_help()
+
+    elseif command == 'stop' then
+        stopped_flag = true
+        warn('stopping')
+
+    elseif command == 'debug' then
+        local v = (args[1] or ''):lower()
+        settings.debug = (v == 'on') or (v ~= 'off' and not settings.debug)
+        config.save(settings)
+        say('debug %s', settings.debug and 'on' or 'off')
+
+    elseif command == 'list' then
+        local any = false
+        for npc_id, by_item in pairs(settings.recipes or {}) do
+            for key, r in pairs(by_item) do
+                any = true
+                say('%s  [%s]  %d step(s)%s',
+                    r.item_name or key, r.npc_name or ('npc ' .. tostring(npc_id)),
+                    #(r.steps or {}), r.item_id and ('  id ' .. tostring(r.item_id)) or '')
+            end
+        end
+        if not any then say('no recipes saved yet -- use //cq learn <item>') end
+
+    elseif command == 'find' then
+        local id, name_or_err = resolve_item(join_args(args))
+        if id then say('%s  (id %d)', name_or_err, id) else warn('%s', name_or_err) end
+
+    elseif command == 'forget' then
+        local q = join_args(args)
+        local id = resolve_item(q)
+        local removed = 0
+        for npc_id, by_item in pairs(settings.recipes or {}) do
+            for key, r in pairs(by_item) do
+                if (id and r.item_id == id) or key == normalize(q) then
+                    by_item[key] = nil
+                    removed = removed + 1
+                end
+            end
+            -- Drop the NPC entry once it is empty so the config does not rot.
+            if next(by_item) == nil then settings.recipes[npc_id] = nil end
+        end
+        config.save(settings)
+        if removed > 0 then say('forgot %d recipe(s)', removed)
+        else warn('no recipe for "%s"', q) end
+
+    elseif command == 'learn' then
+        local q = join_args(args)
+        local id, name = resolve_item(q)
+        if not id then warn('%s', name) return end
+        start(learn_session, { id = id, name = name })
+
+    elseif command == 'buy' then
+        local q, count = split_count(args)
+        count = math.floor(tonumber(count) or 1)
+        if count < 1 then warn('bad count'); return end
+        count = math.min(count, 999)
+
+        local id, name = resolve_item(q)
+        if not id then warn('%s', name) return end
+
+        local npc = find_npc()
+        if not npc then warn('no NPC in range -- target one first') return end
+
+        local recipe = get_recipe(npc.id, name) or get_recipe(npc.id, q)
+        if not recipe then
+            warn('no recipe for "%s" at %s', name, npc.name)
+            warn('run  //cq learn %s  once and it saves automatically', name)
             return
         end
 
-        local profile = args[1] and args[1]:lower() or 'windurst'
-        local count = tonumber(args[2]) or 1
-
-        if profile == 'windurst' or profile == 'windy' then
-            coroutine.schedule(function() execute_engine(run_windurst_sequence, 'Windurst', count) end, 0)
-        elseif profile == 'sandoria' or profile == 'sandy' then
-            coroutine.schedule(function() execute_engine(run_sandoria_sequence, 'Sandoria', count) end, 0)
-        elseif profile == 'bastok' or profile == 'taters' then
-            coroutine.schedule(function() execute_engine(run_bastok_sequence, 'Bastok', count) end, 0)
-        else
-            windower.add_to_chat(167, 'Unknown profile: "' .. profile .. '". Defaulting to Windurst.')
-            coroutine.schedule(function() execute_engine(run_windurst_sequence, 'Windurst', count) end, 0)
+        local room = free_slots()
+        if room < math.min(count, 50) then
+            warn('only %d free slot(s) for %d item(s)', room, count)
         end
 
-    elseif command == 'stop' then
-        if active then
-            active = false
-            windower.add_to_chat(167, 'Conquest: Aborting execution safely...')
-        else
-            windower.add_to_chat(167, 'Conquest is not running.')
-        end
+        start(buy_session, { id = id, name = name }, count, recipe, npc)
+
     else
-        windower.add_to_chat(207, 'Conquest Commands:')
-        windower.add_to_chat(207, '  //cq start [windurst/sandoria/bastok] [number]')
-        windower.add_to_chat(207, '  //cq stop')
+        warn('unknown command "%s" -- try //cq help', command)
     end
 end)
+
+-- Drop transient state so a half-finished session never runs against the wrong
+-- NPC after a zone change or relog.
+windower.register_event('zone change', function()
+    stopped_flag, busy, pending_menu, learn_active = false, false, nil, nil
+end)
+
+windower.register_event('logout', function()
+    stopped_flag, busy, pending_menu, learn_active = false, false, nil, nil
+end)
+
+say('loaded -- //cq help. Run //cq learn <item> before your first //cq buy.')

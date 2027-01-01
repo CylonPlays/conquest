@@ -1,0 +1,11 @@
+{
+  "name": "conquest-tests",
+  "private": true,
+  "description": "Offline test harness for the conquest Windower addon",
+  "scripts": {
+    "test": "node run.js"
+  },
+  "dependencies": {
+    "fengari": "^3.1.0"
+  }
+}
