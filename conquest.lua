@@ -171,6 +171,12 @@ local defaults = {
     poke_attempts = 4,
     -- Pause between poke attempts.
     poke_retry_delay = 1.5,
+    -- Pause between sending the dialog-close and the next poke. The close and
+    -- the poke were firing in the same instant, so the poke could land before
+    -- the client had processed the close and get swallowed. A short beat here
+    -- lets the close take effect first. Tunable because the right value depends
+    -- on how fast the client processes the close.
+    close_poke_delay = 0.5,
     -- Echo every packet to the log. Leave on until things work.
     debug = true,
 }
@@ -811,8 +817,15 @@ local function poke_until_menu(npc)
         -- the poke. Close it first. Sending the exit choice when nothing is
         -- open is harmless, so do it unconditionally rather than gating on
         -- whether a release packet happened to arrive.
-        close_dialog()
+        local closed = close_dialog()
         flush_queue()
+        -- Give the client a beat to process the close before poking. The close
+        -- and the poke used to fire in the same instant, so the poke could land
+        -- before the close took effect and get swallowed.
+        if closed and settings.close_poke_delay > 0 then
+            dbg(('waiting %.2fs for the close to process before poking'):format(settings.close_poke_delay))
+            coroutine.sleep(settings.close_poke_delay)
+        end
 
         pending_menu = nil
         local pok, perr = send_poke(npc)
