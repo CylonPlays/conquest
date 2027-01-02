@@ -780,6 +780,61 @@ check('buys the full requested count even if some are already held', function()
     return true
 end)
 
+check('buyall fills every free slot and stops when full', function()
+    reset_world()
+    add_npc(5001, 'Rabid Wolf, I.M.')
+    seed_recipe(5001, 'musketeer gun', 1002, { { option = 1, unknown1 = 0 } })
+    cmd('buyall', 'musketeer gun')
+
+    -- The reset world has 30 free slots in bag 0. Each purchase occupies one
+    -- more; the run must stop exactly when the last one goes.
+    sleep_hook = function()
+        give_menu(5001, 3, 231, 850)
+        local n = 0
+        for _, pk in ipairs(injected) do
+            if pk._id == 0x05B then n = n + 1 end
+        end
+        if n > 0 then
+            -- One purchase occupies exactly one more slot.
+            for i = 1, n do
+                world.inv[0][i] = { id = 1002, count = 1 }
+            end
+        end
+    end
+    resume_all()
+
+    local choices = 0
+    for _, pk in ipairs(injected) do
+        if pk._id == 0x05B then choices = choices + 1 end
+    end
+    local free = 0
+    for i = 1, 30 do
+        local e = world.inv[0][i]
+        if type(e) ~= 'table' or (e.id or 0) == 0 then free = free + 1 end
+    end
+    local joined = table.concat(chat_lines, '\n')
+    if choices ~= 30 then
+        return false, ('made %d purchases, expected 30'):format(choices)
+    end
+    if free ~= 0 then
+        return false, ('%d slot(s) still free'):format(free)
+    end
+    if not joined:find('inventory full') then
+        return false, 'no inventory-full report: ' .. joined
+    end
+    return true
+end)
+
+check('buyall refuses when the inventory is already full', function()
+    reset_world()
+    add_npc(5001, 'Rabid Wolf, I.M.')
+    for i = 1, 30 do world.inv[0][i] = { id = 2000 + i, count = 1 } end
+    seed_recipe(5001, 'musketeer gun', 1002, { { option = 1, unknown1 = 0 } })
+    cmd('buyall', 'musketeer gun')
+    local joined = table.concat(chat_lines, '\n')
+    return joined:find('already full') ~= nil, joined
+end)
+
 check('resets an open dialog with a real Escape between purchases', function()
     reset_world()
     add_npc(5001, 'Rabid Wolf, I.M.')

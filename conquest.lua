@@ -59,7 +59,7 @@
 
 _addon.name     = 'conquest'
 _addon.author   = 'CylonPlays'
-_addon.version  = '3.2.1'
+_addon.version  = '3.3.0'
 _addon.commands = { 'conquest', 'cq' }
 
 require('coroutine')   -- installs coroutine.sleep / coroutine.schedule
@@ -847,6 +847,9 @@ end
 
 -- `count` means "buy this many", not "end up holding this many" -- so re-running
 -- after an interrupted run tops you up rather than silently doing nothing.
+-- count == 0 means "buy until the primary inventory is full" (//cq buyall);
+-- 0 is a safe sentinel because start() hands arguments through a vararg list,
+-- and a nil in the middle would make that list's length undefined.
 local function buy_session(item, count, recipe, npc)
     local steps = recipe.steps or {}
     if #steps == 0 then
@@ -854,29 +857,56 @@ local function buy_session(item, count, recipe, npc)
         return
     end
 
+    local until_full = (count == 0)
+    -- Progress denominator: the requested count, or the free slots at start.
+    local total = until_full and free_slots() or count
+
     local acquired = 0
-    for n = 1, count do
+    while true do
         if stopped() then break end
+
+        -- Buy until the requested count -- or until the last free slot.
+        if until_full then
+            if free_slots() <= 0 then break end
+        elseif acquired >= count then
+            break
+        end
 
         local room = free_slots()
         if room <= 0 then
-            fail('inventory is full -- free up space and run it again')
+            -- For a fixed-count run this is unexpected; for buyall it is the
+            -- goal, so only the former complains.
+            if not until_full then fail('inventory is full -- free up space and run it again') end
             break
         end
 
         local ok, err = run_one(npc, steps, item)
         if not ok then
             -- A stop is not a failure; anything else is worth reporting.
-            if err ~= 'stopped' then fail('%s -- bought %d of %d', err, acquired, count) end
+            if err ~= 'stopped' then
+                if until_full then fail('%s -- bought %d x %s so far', err, acquired, item.name)
+                else fail('%s -- bought %d of %d', err, acquired, count) end
+            end
             break
         end
 
         acquired = acquired + 1
-        say('bought %d/%d  %s', acquired, count, item.name)
-        if n < count then coroutine.sleep(settings.gap) end
+        say('bought %d/%d  %s', acquired, total, item.name)
+
+        local more
+        if until_full then more = free_slots() > 0 else more = acquired < count end
+        if more then coroutine.sleep(settings.gap) end
     end
 
-    if acquired == count then
+    if until_full then
+        if acquired == 0 then
+            if not stopped() then say('inventory is already full -- nothing bought') end
+        elseif stopped() then
+            say('stopped -- bought %d x %s', acquired, item.name)
+        else
+            say('inventory full -- %d x %s', acquired, item.name)
+        end
+    elseif acquired == count then
         say('finished -- %d x %s', acquired, item.name)
     elseif acquired > 0 then
         say('bought %d of %d %s', acquired, count, item.name)
@@ -1063,6 +1093,7 @@ end
 local function cmd_help()
     say('conquest 3.0 -- packet-driven Conquest purchases')
     say('  //cq buy <count> <item>    buy from the NPC you have targeted')
+    say('  //cq buyall <item>         buy until the inventory is full')
     say('  //cq learn <item>          record a recipe by buying it once by hand')
     say('  //cq list                  show saved recipes')
     say('  //cq forget <item>         delete a saved recipe')
@@ -1224,6 +1255,32 @@ windower.register_event('addon command', function(command, ...)
         end
 
         start(buy_session, { id = id, name = name }, count, recipe, npc)
+
+    elseif command == 'buyall' then
+        -- Fill every free primary-inventory slot, one purchase at a time.
+        -- count 0 is buy_session's "until full" sentinel (see its comment).
+        local q = join_args(args)
+        local id, name = resolve_item(q)
+        if not id then warn('%s', name) return end
+
+        local npc = find_npc()
+        if not npc then warn('no NPC in range -- target one first') return end
+
+        local recipe = get_recipe(npc.id, name) or get_recipe(npc.id, q)
+        if not recipe then
+            warn('no recipe for "%s" at %s', name, npc.name)
+            warn('run  //cq learn %s  once and it saves automatically', name)
+            return
+        end
+
+        local room = free_slots()
+        if room <= 0 then
+            warn('inventory is already full')
+            return
+        end
+
+        say('buying until the inventory is full -- %d free slot(s)', room)
+        start(buy_session, { id = id, name = name }, 0, recipe, npc)
 
     else
         warn('unknown command "%s" -- try //cq help', command)

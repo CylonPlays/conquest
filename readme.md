@@ -86,6 +86,7 @@ saved to your Windower config and survive relogs.
 | Command | What it does |
 |---|---|
 | `//cq buy <count> <item>` | Buy from the NPC you have targeted |
+| `//cq buyall <item>` | Buy until every free primary-inventory slot is filled |
 | `//cq learn <item>` | Record a recipe by buying the item once by hand |
 | `//cq list` | Show every saved recipe |
 | `//cq forget <item>` | Delete a saved recipe |
@@ -171,9 +172,9 @@ npm install
 node run.js
 ```
 
-33 tests cover name resolution, recipe learning, recipe replay, the packet
-sequence, the Escape reset between purchases, config migration, timeouts,
-inventory guards, the stop path, and the error handler.
+35 tests cover name resolution, recipe learning, recipe replay, the packet
+sequence, the Escape reset between purchases, config migration, buyall filling
+the inventory, timeouts, inventory guards, the stop path, and the error handler.
 
 > **These tests do not prove the addon works in game.** They verify the logic
 > and the packet plumbing against the documented packet contract. The packet
