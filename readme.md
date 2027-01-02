@@ -131,6 +131,9 @@ Success is confirmed by the item actually arriving in your inventory, never by
 assuming a keypress worked. If the NPC will not sell to you — not enough CP,
 wrong rank, wrong nation — the addon says so instead of silently spinning.
 
+A 3-second pause (`gap` in the config) sits between purchases. The state
+machine does not need it — it is there so a run does not look robotic.
+
 ---
 
 ## Troubleshooting
@@ -168,9 +171,9 @@ npm install
 node run.js
 ```
 
-32 tests cover name resolution, recipe learning, recipe replay, the packet
-sequence, the Escape reset between purchases, timeouts, inventory guards, the
-stop path, and the error handler.
+33 tests cover name resolution, recipe learning, recipe replay, the packet
+sequence, the Escape reset between purchases, config migration, timeouts,
+inventory guards, the stop path, and the error handler.
 
 > **These tests do not prove the addon works in game.** They verify the logic
 > and the packet plumbing against the documented packet contract. The packet
