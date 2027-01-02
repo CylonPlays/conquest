@@ -59,7 +59,7 @@
 
 _addon.name     = 'conquest'
 _addon.author   = 'CylonPlays'
-_addon.version  = '3.3.0'
+_addon.version  = '3.3.1'
 _addon.commands = { 'conquest', 'cq' }
 
 require('coroutine')   -- installs coroutine.sleep / coroutine.schedule
@@ -176,7 +176,7 @@ local defaults = {
     -- Pause between two items. The state machine does not need it -- it is
     -- there so a run does not look robotic: purchases land on a steady beat
     -- instead of back-to-back. Deliberate; tune to taste.
-    gap = 3.0,
+    gap = 6.0,
     -- How many times to re-poke if the NPC ignores us. A poke issued in the
     -- same second as an NPC release is silently dropped, so retrying is more
     -- reliable than waiting for an arbitrary settle period.
@@ -208,12 +208,12 @@ for key, want in pairs(defaults) do
     end
 end
 
--- Migrate a settings file still pinned to the old 1s gap default. A saved
--- value shadows the new default forever, and exactly 1.0 was the old default
--- rather than a deliberate choice -- so anyone carrying an old config over
--- gets the new pacing without having to edit data/settings.xml by hand.
+-- Migrate a settings file still pinned to an old gap default. A saved value
+-- shadows the new default forever, and these exact values were past defaults
+-- rather than deliberate choices -- so anyone carrying an old config over
+-- gets the current pacing without editing data/settings.xml by hand.
 -- Anyone who wants a different pause can set any other value.
-if settings.gap == 1.0 then settings.gap = defaults.gap end
+if settings.gap == 1.0 or settings.gap == 3.0 then settings.gap = defaults.gap end
 
 -- =============================================================================
 -- RECIPE STORE

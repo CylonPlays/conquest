@@ -246,7 +246,7 @@ local function reset_config()
     config_store.menu_timeout = 10
     config_store.item_timeout = 20
     config_store.learn_timeout = 180
-    config_store.gap          = 3.0
+    config_store.gap          = 6.0
     config_store.debug        = true
 end
 
@@ -1010,11 +1010,19 @@ check('zone change clears transient state', function()
     return true
 end)
 
-check('migrates a config still pinned to the old 1s gap', function()
+check('migrates a config still pinned to an old gap default', function()
     reset_world()
     config_store.gap = 1.0   -- a settings.xml written by an older version
-    load_addon()             -- reload: the addon must migrate it to the new default
-    return config_store.gap == 3.0, ('gap is %s after migration'):format(tostring(config_store.gap))
+    load_addon()
+    if config_store.gap ~= 6.0 then
+        return false, ('gap is %s after migrating 1.0'):format(tostring(config_store.gap))
+    end
+    config_store.gap = 3.0   -- ...or one pinned to the intermediate default
+    load_addon()
+    if config_store.gap ~= 6.0 then
+        return false, ('gap is %s after migrating 3.0'):format(tostring(config_store.gap))
+    end
+    return true
 end)
 
 -- -----------------------------------------------------------------------------

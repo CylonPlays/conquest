@@ -132,7 +132,7 @@ Success is confirmed by the item actually arriving in your inventory, never by
 assuming a keypress worked. If the NPC will not sell to you — not enough CP,
 wrong rank, wrong nation — the addon says so instead of silently spinning.
 
-A 3-second pause (`gap` in the config) sits between purchases. The state
+A 6-second pause (`gap` in the config) sits between purchases. The state
 machine does not need it — it is there so a run does not look robotic.
 
 ---
